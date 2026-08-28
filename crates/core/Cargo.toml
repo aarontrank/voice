@@ -1,0 +1,36 @@
+[package]
+name = "voice_analyzer_core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+default = ["embedded-model", "embedded-background", "docs"]
+# Training code is compiled only for tools/train-tagger, never into the shipped binary.
+train = []
+# Gates the include_bytes! of assets/tagger.bin.
+embedded-model = []
+# Gates the include of assets/background_*; built by tools/build-background.
+embedded-background = []
+# Word and PDF extraction (D13). On by default: a corpus that needs hand
+# converting is a corpus that never gets built.
+docs = ["dep:zip", "dep:quick-xml", "dep:pdf-extract"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+memmap2 = "0.9"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rayon = "1"
+regex = "1"
+unicode-normalization = "0.1"
+unicode-segmentation = "1"
+toml = "0.8"
+zip = { version = "2", default-features = false, features = ["deflate"], optional = true }
+quick-xml = { version = "0.36", optional = true }
+pdf-extract = { version = "0.7", optional = true }
+
+[lints.rust]
+unsafe_code = "forbid"

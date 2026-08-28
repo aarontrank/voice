@@ -1,0 +1,28 @@
+# Build output.
+/target
+
+# Corpora fetched by tooling, all reproducible:
+#   data/treebanks  — UD EWT + GUM, for tools/train-tagger and build-background
+#   data/validation — public-domain authors, for tools/validate
+#   data/valbg      — the period-matched background used in the D4 comparison
+# 56 MB of Gutenberg and UD downloads; the scripts that fetch them are in git.
+/data
+
+# Exported profile bundles. These contain an archive of someone's personal
+# writing (§15) — never commit one, even to a private repo.
+*.vaprof
+
+# A store, if one is ever pointed at the repo with --data-dir.
+/.voice_analyzer
+
+# Interrupted writes.
+*.bin.tmp
+
+# macOS.
+.DS_Store
+
+# Generated assets. Derived from Universal Dependencies treebanks, one of which
+# (GUM) is CC BY-NC-SA — so derived data is not redistributable and these are
+# built locally by ./install.sh instead of shipped. See README, Licensing.
+/assets/*.bin
+/assets/*.json

@@ -1,0 +1,38 @@
+voice_analyzer
+==============
+
+This software is MIT licensed (see LICENSE). It depends on and interoperates
+with third-party work under the terms below.
+
+Rust dependencies
+-----------------
+All 128 transitive crates are permissive: MIT, Apache-2.0, BSD-2/3-Clause,
+Zlib, 0BSD, Unlicense, or Unicode-3.0. Two require their notices reproduced by
+downstream distributors:
+
+  * Unicode-3.0 — Unicode, Inc. License Agreement for Data Files and Software
+  * BSD-3-Clause — see the respective crate's LICENSE file
+
+`rusqlite` statically links SQLite, which is in the public domain.
+
+Generated assets (not distributed with this repository)
+-------------------------------------------------------
+`assets/` is produced locally by tools/train-tagger and tools/build-background
+from the Universal Dependencies English treebanks:
+
+  * UD_English-EWT — CC BY-SA 4.0
+    https://github.com/UniversalDependencies/UD_English-EWT
+  * UD_English-GUM — CC BY-NC-SA 4.0 (NonCommercial)
+    https://github.com/UniversalDependencies/UD_English-GUM
+
+Those terms attach to anything derived from them, which is why the derived
+artifacts are generated on the user's machine rather than shipped here. If you
+redistribute assets you have generated, you inherit those obligations —
+including GUM's NonCommercial clause.
+
+Please cite the Universal Dependencies project if you publish work using them.
+
+Validation corpus (not distributed)
+-----------------------------------
+tools/validate uses public-domain texts from Project Gutenberg, downloaded by
+scripts/fetch-corpora.sh. They are not included in this repository.

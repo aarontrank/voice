@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/cli", "tools/train-tagger", "tools/build-background", "tools/validate"]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.83"
+license = "NONE"
+publish = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

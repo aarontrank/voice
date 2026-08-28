@@ -1,0 +1,884 @@
+//! Human and JSON rendering. Terminal output when attached to a TTY, JSON when
+//! asked for it explicitly.
+
+use serde_json::json;
+use voice_analyzer_core::error::Error;
+use voice_analyzer_core::features::{self, Family};
+use voice_analyzer_core::ingest::IngestReport;
+use voice_analyzer_core::calibrate::Calibration;
+use voice_analyzer_core::profile::Profile;
+use voice_analyzer_core::store::manifest::Filter;
+use voice_analyzer_core::store::{ProfileStore, Store};
+use voice_analyzer_core::{profile, tagger};
+
+const OK: u8 = 0;
+
+fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub fn list(store: &Store, as_json: bool) -> Result<u8, Error> {
+    let names = store.list_profiles()?;
+    let mut rows = Vec::new();
+    for n in &names {
+        let ps = store.open_profile(n)?;
+        let (docs, words) = ps.manifest.totals()?;
+        let built = profile::load(&ps)?.map(|p| p.built_at).unwrap_or_default();
+        rows.push((n.clone(), docs, words, built));
+    }
+
+    if as_json {
+        let v: Vec<_> = rows
+            .iter()
+            .map(|(n, d, w, b)| json!({"profile": n, "docs": d, "words": w, "built_at": b}))
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(OK);
+    }
+
+    if rows.is_empty() {
+        println!("no profiles yet — create one with:  voice_analyzer --create <name>");
+        println!("store: {}", store.root().display());
+        return Ok(OK);
+    }
+    println!("{:<20} {:>7} {:>12}  {}", "PROFILE", "DOCS", "WORDS", "BUILT");
+    for (n, d, w, b) in rows {
+        println!(
+            "{:<20} {:>7} {:>12}  {}",
+            n,
+            d,
+            thousands(w),
+            if b.is_empty() { "-" } else { &b }
+        );
+    }
+    println!("\nstore: {}", store.root().display());
+    Ok(OK)
+}
+
+pub fn ls_corpus(ps: &ProfileStore, f: &Filter, as_json: bool) -> Result<u8, Error> {
+    let mut wide = f.clone();
+    wide.include_short = true;
+    let docs = ps.manifest.list(&wide)?;
+
+    if as_json {
+        let v: Vec<_> = docs
+            .iter()
+            .map(|d| {
+                json!({
+                    "sha": d.sha, "title": d.title, "source": d.source,
+                    "tags": d.tags, "date": d.date, "words": d.words,
+                    "sentences": d.sentences, "too_short": d.too_short,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(OK);
+    }
+
+    if docs.is_empty() {
+        println!("profile '{}' has no archived documents", ps.name);
+        return Ok(OK);
+    }
+    println!(
+        "{:<12} {:<11} {:>7}  {:<22} {}",
+        "SHA", "DATE", "WORDS", "TAGS", "TITLE"
+    );
+    for d in &docs {
+        let mark = if d.too_short { " (short)" } else { "" };
+        println!(
+            "{:<12} {:<11} {:>7}  {:<22} {}{}",
+            &d.sha[..10.min(d.sha.len())],
+            d.date,
+            d.words,
+            d.tags.join(","),
+            d.title,
+            mark
+        );
+    }
+    println!("\n{} documents", docs.len());
+    Ok(OK)
+}
+
+pub fn ingest(
+    r: &IngestReport,
+    p: Option<&Profile>,
+    cal: Option<&Calibration>,
+    dry_run: bool,
+    as_json: bool,
+) -> Result<u8, Error> {
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "dry_run": dry_run,
+                "added": r.added.len(),
+                "words_added": r.words_added(),
+                "duplicates": r.duplicates.len(),
+                "too_short": r.too_short.len(),
+                "skipped": r.skipped.iter().map(|(p, why)| json!({
+                    "path": p.to_string_lossy(), "reason": why
+                })).collect::<Vec<_>>(),
+                "vectors": r.vectors.iter().map(|(p, v)| json!({
+                    "path": p.to_string_lossy(),
+                    "features": features::registry().iter().zip(v.iter())
+                        .map(|(c, x)| (c.name.clone(), *x))
+                        .collect::<std::collections::BTreeMap<_, _>>(),
+                })).collect::<Vec<_>>(),
+                "profile": p.map(|p| json!({
+                    "docs": p.doc_count, "words": p.word_count,
+                    "adequacy": p.adequacy(),
+                    "below_scoring_floor": p.below_scoring_floor(),
+                })),
+                "calibration": cal.map(|c| json!({
+                    "usable": c.usable, "auc": c.auc, "quality": c.quality(),
+                    "recommended_threshold": c.recommended_threshold,
+                })),
+            }))?
+        );
+        return Ok(OK);
+    }
+
+    if dry_run && !r.vectors.is_empty() {
+        println!("EXTRACTED FEATURES (nothing written)\n");
+        for (path, v) in &r.vectors {
+            println!("{}", path.display());
+            let mut fam = "";
+            for (i, col) in features::interpretable() {
+                if col.family.as_str() != fam {
+                    fam = col.family.as_str();
+                    println!("  {}", fam.to_uppercase());
+                }
+                println!(
+                    "    {:<26} {:>10.3}  {}",
+                    col.name,
+                    v.get(i).copied().unwrap_or(0.0),
+                    col.unit
+                );
+            }
+            let blocks = features::N_FEATURES - features::N_SCALAR;
+            let nonzero = v[features::N_SCALAR..].iter().filter(|x| **x != 0.0).count();
+            println!(
+                "    [{} comparison columns, {} non-zero]\n",
+                blocks, nonzero
+            );
+        }
+    }
+
+    let verb = if dry_run { "would add" } else { "added" };
+    println!(
+        "{verb} {} documents ({} words)",
+        r.added.len(),
+        thousands(r.words_added())
+    );
+    if !r.duplicates.is_empty() {
+        println!("  {} already archived (unchanged)", r.duplicates.len());
+    }
+    if !r.too_short.is_empty() {
+        println!(
+            "  {} below {} words: archived, excluded from the profile",
+            r.too_short.len(),
+            voice_analyzer_core::ingest::MIN_WORDS
+        );
+    }
+    for (path, why) in &r.skipped {
+        println!("  skipped {}: {why}", path.display());
+    }
+
+    if let Some(p) = p {
+        println!(
+            "\nprofile '{}': {} documents, {} words — {}",
+            p.name,
+            p.doc_count,
+            thousands(p.word_count),
+            p.adequacy()
+        );
+        coverage_advice(p);
+    }
+    if let Some(c) = cal {
+        if c.usable {
+            println!(
+                "calibration: AUC {:.3} ({}), pass mark {}",
+                c.auc,
+                c.quality(),
+                c.recommended_threshold
+            );
+        } else {
+            for n in &c.notes {
+                println!("calibration: {n}");
+            }
+        }
+    }
+    Ok(OK)
+}
+
+/// §5 step 9: say what the profile still needs, rather than leaving the user to
+/// discover at scoring time that it was never going to work.
+fn coverage_advice(p: &Profile) {
+    if p.below_scoring_floor() {
+        let docs_needed = 10usize.saturating_sub(p.doc_count);
+        let words_needed = 15_000u64.saturating_sub(p.word_count);
+        let mut parts = Vec::new();
+        if docs_needed > 0 {
+            parts.push(format!("{docs_needed} more documents"));
+        }
+        if words_needed > 0 {
+            parts.push(format!("{} more words", thousands(words_needed)));
+        }
+        println!("  needs {} before a score is possible", parts.join(" and "));
+    } else if p.doc_count < 20 || p.word_count < 50_000 {
+        println!("  scores will carry `confidence: low` until 20 documents / 50,000 words");
+    }
+    let ready = p.tags.iter().filter(|t| t.register_ready).count();
+    if ready < 2 {
+        println!(
+            "  {} register(s) ready; tag documents (--tag email, --tag essay) so registers \
+             can be scored separately",
+            ready
+        );
+    }
+}
+
+pub fn stats(
+    ps: &ProfileStore,
+    f: &Filter,
+    cal: Option<&Calibration>,
+    as_json: bool,
+) -> Result<u8, Error> {
+    let p = match profile::load(ps)? {
+        Some(p) => p,
+        None => {
+            println!("profile '{}' has nothing ingested yet", ps.name);
+            return Ok(OK);
+        }
+    };
+
+    // profile.json is derived from vectors.bin, so a registry change makes these
+    // numbers stale rather than wrong-looking. Reporting them as current would be
+    // exactly the silent incomparability §4 exists to prevent.
+    let current = voice_analyzer_core::features::schema_version();
+    if p.schema_version != current {
+        return Err(Error::SchemaMismatch {
+            stored: p.schema_version,
+            current,
+        });
+    }
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({"profile": p, "calibration": cal}))?
+        );
+        return Ok(OK);
+    }
+
+    let docs = ps.manifest.list(f)?;
+    println!("profile      {}", p.name);
+    println!(
+        "corpus       {} documents, {} words, {} sentences",
+        p.doc_count,
+        thousands(p.word_count),
+        thousands(p.sentence_count)
+    );
+    println!("adequacy     {}", p.adequacy());
+    println!("built        {}", p.built_at);
+    println!(
+        "schema       features {:x}, tagger v{}",
+        p.schema_version, p.tagger_version
+    );
+    if let (Some(a), Some(b)) = (
+        docs.first().map(|d| d.date.clone()),
+        docs.last().map(|d| d.date.clone()),
+    ) {
+        println!("date range   {a} .. {b}");
+    }
+    if let Some(s) = &p.since {
+        println!("--since      {s}");
+    }
+    if let Some(u) = &p.until {
+        println!("--until      {u}");
+    }
+
+    if let Some(c) = cal {
+        println!("\nCALIBRATION");
+        println!("  built            {}", c.built_at);
+        println!(
+            "  populations      {} genuine (leave-one-out), {} impostor",
+            c.n_genuine, c.n_impostor
+        );
+        if c.usable {
+            println!("  ROC-AUC          {:.3}  ({})", c.auc, c.quality());
+            println!("  equal-error rate {:.3}", c.eer);
+            println!("  pass mark        {}  (25th percentile of the author's own documents)", c.recommended_threshold);
+            println!("  5% false-accept  {}   1% false-accept  {}", c.score_at_far5, c.score_at_far1);
+            println!("  own-score spread {:.3}", c.genuine_sd);
+        } else {
+            println!("  UNUSABLE — no score will be produced");
+        }
+        for n in &c.notes {
+            println!("  note: {n}");
+        }
+    }
+
+    if !p.idiolect.signatures.is_empty() {
+        println!("\nSIGNATURE PHRASES  (used far more than writing in general)");
+        for s in p.idiolect.signatures.iter().take(15) {
+            println!(
+                "  {:<34} {:>5.1}/10k  in {} documents",
+                format!("\"{}\"", voice_analyzer_core::idiolect::readable(&s.text)),
+                s.per_10k,
+                s.docs
+            );
+        }
+        if !p.idiolect.anti.is_empty() {
+            println!("\nNEVER USED  (common elsewhere, absent here)");
+            let sample: Vec<&str> = p.idiolect.anti.iter().take(18).map(|s| s.as_str()).collect();
+            println!("  {}", sample.join(", "));
+        }
+    }
+
+    if !p.tags.is_empty() {
+        println!("\nREGISTERS");
+        for t in &p.tags {
+            println!(
+                "  {:<16} {:>4} docs {:>9} words  {}",
+                t.tag,
+                t.docs,
+                thousands(t.words),
+                if t.register_ready {
+                    "ready"
+                } else {
+                    "needs 5 docs / 5k words"
+                }
+            );
+        }
+    }
+
+    println!("\nVOICE PROFILE  (mean +/- the author's own variation, with 10th-90th range)");
+    let mut current = "";
+    // Only the interpretable families are printed. The function-word, POS-gram
+    // and character-gram blocks are thousands of columns that exist to be
+    // compared, not read; dumping them would bury the ones a person can act on.
+    for (_, col) in features::interpretable() {
+        let Some(s) = p.feature(&col.name) else { continue };
+        let fam = col.family.as_str();
+        if fam != current {
+            println!("\n  {}", fam.to_uppercase());
+            current = fam;
+        }
+        println!(
+            "    {:<26} {:>9.3} +/- {:<8.3} [{:>8.3} .. {:>8.3}]  {}",
+            col.name, s.mean, s.sd, s.p10, s.p90, col.unit
+        );
+    }
+
+    let blocks = features::N_FEATURES - features::N_SCALAR;
+    println!(
+        "\n{} interpretable features across {} families, plus {} comparison columns \
+         ({} function words, {} POS unigrams, {} POS-bigram buckets, {} char-gram buckets)",
+        features::N_SCALAR,
+        Family::INTERPRETABLE.len(),
+        blocks,
+        features::blocks::N_FUNCWORDS,
+        features::blocks::N_POS,
+        features::blocks::N_POS_BIGRAMS,
+        features::blocks::N_CHARGRAMS,
+    );
+    println!("tagger: {} PTB tags", tagger::embedded().n_tags());
+    Ok(OK)
+}
+
+pub fn background_stats(store: &Store, as_json: bool) -> Result<u8, Error> {
+    let bg = voice_analyzer_core::background::Background::load(store.root())?;
+    let notes = bg.adequacy();
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "source": bg.stats.source,
+                "built_at": bg.stats.built_at,
+                "is_bootstrap": bg.is_bootstrap,
+                "docs": bg.stats.docs,
+                "words": bg.stats.words,
+                "authors": bg.stats.authors,
+                "impostor_pool": bg.impostors.rows(),
+                "adequacy": notes,
+            }))?
+        );
+        return Ok(OK);
+    }
+
+    println!("source       {}", bg.stats.source);
+    println!("built        {}", bg.stats.built_at);
+    println!("documents    {}", thousands(bg.stats.docs as u64));
+    println!("words        {}", thousands(bg.stats.words));
+    println!("authors      {} (lower bound)", bg.stats.authors);
+    println!("impostors    {} vectors available for §8.3", bg.impostors.rows());
+    if notes.is_empty() {
+        println!("\nadequate for scoring");
+    } else {
+        println!("\nADEQUACY");
+        for n in &notes {
+            println!("  - {n}");
+        }
+        println!(
+            "\nA thin or single-genre background degrades every score in ways the tool\n\
+             cannot detect. Build one from your own reading:\n  \
+             voice_analyzer --build-background ~/reading/"
+        );
+    }
+    Ok(OK)
+}
+
+/// A coarse visual for a passage score. Ten cells, so the eye can find the
+/// weak passage without reading numbers.
+fn heat(score: u8) -> String {
+    const CELLS: usize = 10;
+    let filled = ((score as usize * CELLS) + 50) / 100;
+    let ch = if score >= 80 {
+        '\u{2588}'
+    } else if score >= 55 {
+        '\u{2593}'
+    } else if score >= 30 {
+        '\u{2592}'
+    } else {
+        '\u{2591}'
+    };
+    let mut out: String = std::iter::repeat(ch).take(filled).collect();
+    out.push_str(&"\u{00b7}".repeat(CELLS - filled));
+    out
+}
+
+pub fn analyze(
+    path: &std::path::Path,
+    p: &Profile,
+    bg: &voice_analyzer_core::background::Background,
+    cal: Option<&Calibration>,
+    r: &voice_analyzer_core::score::Scored,
+    rivals: &[(String, Option<u8>)],
+    as_json: bool,
+) -> Result<u8, Error> {
+    let below_floor = p.below_scoring_floor();
+    let d = &r.distances;
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "schema": "voice_analyzer.analysis/1",
+                "profile": p.name,
+                "candidate": path.to_string_lossy(),
+                "score": r.score,
+                "ci95": r.ci95,
+                "confidence": r.confidence,
+                "threshold": r.threshold,
+                "passed": r.passed,
+                "generic_prose": r.generic_prose,
+                "register_used": r.register_used,
+                "register_calibrated": r.register_calibrated,
+                "below_scoring_floor": below_floor,
+                "words": d.words,
+                "components": r.raw,
+                "families": d.families,
+                "top_deviations": d.top_deviations,
+                "next_actions": r.next_actions,
+                "loop_advice": r.loop_advice,
+                "passages": r.chunks,
+                "verbatim": r.verbatim,
+                "phrases": r.phrases,
+                "verify": r.verify,
+                "against": rivals.iter().map(|(n, s)| json!({"profile": n, "score": s}))
+                    .collect::<Vec<_>>(),
+                "discrimination": voice_analyzer_core::score::discrimination(r.score, rivals).map(|(m, v)| json!({
+                    "margin": m, "verdict": v
+                })),
+                "calibration": cal.map(|c| json!({
+                    "usable": c.usable,
+                    "auc": c.auc,
+                    "quality": c.quality(),
+                    "recommended_threshold": c.recommended_threshold,
+                    "score_at_far5": c.score_at_far5,
+                    "genuine_deviation_p90": c.genuine_deviation_p90,
+                })),
+                "background": {
+                    "is_bootstrap": d.background_is_bootstrap,
+                    "docs": bg.stats.docs,
+                },
+            }))?
+        );
+        return Ok(if below_floor && r.score.is_none() { 3 } else { OK });
+    }
+
+    println!("candidate    {}", path.display());
+    println!(
+        "profile      {} ({} docs, {} words)",
+        p.name,
+        p.doc_count,
+        thousands(p.word_count)
+    );
+    println!("length       {} words", thousands(d.words));
+    match (&r.register_used, r.register_calibrated) {
+        (Some(t), true) => println!("register     {t} (own calibration)"),
+        (Some(t), false) => println!(
+            "register     {t} (profile calibration — this register has too few documents \
+             for its own)"
+        ),
+        (None, _) => println!("register     whole profile"),
+    }
+    println!();
+
+    match r.score {
+        Some(s) => {
+            println!("SCORE  {s}/100   confidence: {}", r.confidence);
+            println!("       [{:<34}]", "=".repeat((s as usize) / 3));
+            if let Some(ci) = r.ci95 {
+                println!("       95% interval {}..{} across passages", ci[0], ci[1]);
+            }
+            if let Some(t) = r.threshold {
+                println!(
+                    "       pass mark {t} — {}",
+                    if r.passed == Some(true) { "PASSED" } else { "not reached" }
+                );
+            }
+            println!(
+                "\n       A calibrated probability, not a similarity percentage: {s} means\n\
+                 \x20      roughly a {s}% chance this came from that voice, given how much the\n\
+                 \x20      author's own documents vary and how other writers score."
+            );
+            if r.generic_prose {
+                println!(
+                    "\n       WARNING: this also scores well against unrelated writers. It is\n\
+                     \x20      passing by being unremarkable, not by being characteristic."
+                );
+            }
+        }
+        None => {
+            println!("NO SCORE");
+            if below_floor {
+                println!(
+                    "  profile holds {} documents / {} words, below the floor of 10 / 15,000.",
+                    p.doc_count,
+                    thousands(p.word_count)
+                );
+            }
+            if let Some(c) = cal {
+                for n in &c.notes {
+                    println!("  {n}");
+                }
+            }
+            println!("  The deviations below need only per-feature means, so they still apply.");
+        }
+    }
+
+    if let Some(v) = &r.verify {
+        let verdict = match v.verdict {
+            "holds" => "HOLDS — the match survived a different sampling of the metric",
+            "soft" => "SOFT — provisional; the score moved more than this profile usually does",
+            _ => "OVERFIT — the score collapsed under resampling; do not trust this draft",
+        };
+        println!(
+            "\nVERIFY  reseeded score {} ({:+}), tolerance +/-{}\n        {verdict}",
+            v.score, v.gap, v.tolerance
+        );
+    }
+
+    if !rivals.is_empty() {
+        println!("\nAGAINST OTHER PROFILES");
+        for (name, s) in rivals {
+            println!(
+                "  {:<20} {}",
+                name,
+                s.map(|v| format!("{v}/100")).unwrap_or_else(|| "no score".into())
+            );
+        }
+        match voice_analyzer_core::score::discrimination(r.score, rivals) {
+            Some((margin, "weak")) => println!(
+                "  margin {margin} — WEAK. This text matches other profiles nearly as well,\n\
+                 \x20 which means it is scoring on being unremarkable rather than on being\n\
+                 \x20 characteristic of anyone."
+            ),
+            Some((margin, v)) => println!("  margin {margin} — {v}"),
+            None => {}
+        }
+        println!(
+            "  (each score is calibrated against its own profile's populations, so the\n\
+             \x20 comparison is meaningful but not exact)"
+        );
+    }
+
+    if let Some(v) = &r.verbatim {
+        if v.capped {
+            println!(
+                "\nVERBATIM COPYING  {:.1}% of this draft's 8-word runs appear in the corpus\n\
+                 \x20 ({} of {}). The score is capped at {}. Reproducing the author's sentences\n\
+                 \x20 is not matching their voice — rewrite the copied passages.",
+                v.share * 100.0,
+                v.matched,
+                v.total,
+                voice_analyzer_core::verbatim::CAPPED_SCORE
+            );
+        }
+    }
+
+    if let Some(ph) = &r.phrases {
+        if !ph.overused.is_empty() {
+            println!("\nOVERUSED SIGNATURES  (this is what pastiche looks like)");
+            for f in &ph.overused {
+                println!("  \"{}\" x{} — {}", voice_analyzer_core::idiolect::readable(&f.phrase), f.yours, f.note);
+            }
+        }
+        if !ph.missing_signatures.is_empty() {
+            println!("\nSIGNATURE PHRASES THE AUTHOR USES AND THIS DRAFT DOES NOT");
+            for f in &ph.missing_signatures {
+                println!("  \"{}\" — {:.1} per 10k words", voice_analyzer_core::idiolect::readable(&f.phrase), f.author_per_10k);
+            }
+        }
+        if !ph.unlike_author.is_empty() {
+            println!("\nWORDS THE AUTHOR NEVER USES");
+            for f in &ph.unlike_author {
+                println!("  \"{}\" x{} — {}", voice_analyzer_core::idiolect::readable(&f.phrase), f.yours, f.note);
+            }
+        }
+    }
+
+    if !r.next_actions.is_empty() {
+        println!("\nDO THIS FIRST");
+        for (i, a) in r.next_actions.iter().enumerate() {
+            println!("  {}. {a}", i + 1);
+        }
+    }
+    println!("\n{}", r.loop_advice);
+
+    println!("\nCOMPONENTS  (lower distance is closer; impostor is a win rate)");
+    println!("  burrows delta       {:>8.3}", r.raw.delta);
+    println!("  cosine delta        {:>8.3}", r.raw.delta_cosine);
+    println!("  weighted deviation  {:>8.3}", r.raw.deviation);
+    println!(
+        "  impostor wins       {:>8.3}   of {} rounds against 25 other writers",
+        r.raw.impostor,
+        voice_analyzer_core::score::IMPOSTOR_ROUNDS
+    );
+
+    println!("\nBY FAMILY  (mean deviation in the author's own sigmas)");
+    for f in &d.families {
+        let bar = "#".repeat(((f.deviation * 6.0).round() as usize).min(40));
+        println!(
+            "  {:<16} {:>6.2}  w={:.2}  {:<40} {} features",
+            f.family, f.deviation, f.weight, bar, f.features
+        );
+    }
+
+    if !r.chunks.is_empty() {
+        println!("\nPASSAGE HEAT MAP");
+        let worst = r
+            .chunks
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, c)| c.score)
+            .map(|(i, _)| i);
+        for (i, c) in r.chunks.iter().enumerate() {
+            let mark = if Some(i) == worst { "  <- weakest" } else { "" };
+            println!(
+                "  {:>5}-{:<5} {} {:>3}  {}{}",
+                c.start_word,
+                c.end_word,
+                heat(c.score),
+                c.score,
+                c.excerpt,
+                mark
+            );
+        }
+    }
+
+    println!("\nRANKED DEVIATIONS");
+    for t in &d.top_deviations {
+        println!(
+            "  {:<26} {:>9.3} vs {:<9.3} {:>+6.1} sigma  [{}]",
+            t.feature, t.yours, t.author_mean, t.z, t.family
+        );
+        if let Some(f) = &t.fix {
+            println!("      {f}");
+        }
+    }
+
+    if d.background_is_bootstrap {
+        println!(
+            "\nNote: z-scored against the bootstrap background corpus. Build one from your\n\
+             own reading for better-grounded numbers (--build-background)."
+        );
+    }
+    Ok(if below_floor && r.score.is_none() { 3 } else { OK })
+}
+
+
+pub fn compare(
+    p: &Profile,
+    scored: &[(std::path::PathBuf, voice_analyzer_core::score::Scored)],
+    as_json: bool,
+) -> Result<u8, Error> {
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "schema": "voice_analyzer.compare/1",
+                "profile": p.name,
+                "candidates": scored.iter().map(|(path, r)| json!({
+                    "candidate": path.to_string_lossy(),
+                    "score": r.score,
+                    "words": r.distances.words,
+                    "components": r.raw,
+                    "families": r.distances.families,
+                })).collect::<Vec<_>>(),
+            }))?
+        );
+        return Ok(OK);
+    }
+
+    println!("profile      {}\n", p.name);
+    println!("{:<40} {:>7} {:>10} {:>12}", "CANDIDATE", "SCORE", "WORDS", "DEVIATION");
+    for (path, r) in scored {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string_lossy().to_string());
+        println!(
+            "{:<40} {:>7} {:>10} {:>12.3}",
+            name,
+            r.score.map(|s| s.to_string()).unwrap_or_else(|| "-".into()),
+            thousands(r.distances.words),
+            r.raw.deviation
+        );
+    }
+
+    // Where the two differ is more useful than which one wins: it says what to
+    // carry across from one draft to the other.
+    if scored.len() == 2 {
+        let (a, b) = (&scored[0].1, &scored[1].1);
+        println!("\nWHERE THEY DIFFER  (deviation in the author's own sigmas)");
+        println!("  {:<16} {:>10} {:>10} {:>10}", "FAMILY", "FIRST", "SECOND", "DIFF");
+        let mut rows: Vec<(String, f64, f64)> = Vec::new();
+        for fa in &a.distances.families {
+            if let Some(fb) = b.distances.families.iter().find(|f| f.family == fa.family) {
+                rows.push((fa.family.clone(), fa.deviation, fb.deviation));
+            }
+        }
+        rows.sort_by(|x, y| {
+            (y.1 - y.2)
+                .abs()
+                .partial_cmp(&(x.1 - x.2).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for (fam, x, y) in rows {
+            println!("  {:<16} {:>10.2} {:>10.2} {:>+10.2}", fam, x, y, y - x);
+        }
+        match (a.score, b.score) {
+            (Some(x), Some(y)) if x != y => println!(
+                "\nThe {} draft is closer. The families above with the largest difference are\n\
+                 what to carry across from it.",
+                if x > y { "first" } else { "second" }
+            ),
+            (Some(_), Some(_)) => println!("\nThe two drafts score the same."),
+            _ => {}
+        }
+    }
+    Ok(OK)
+}
+
+pub fn explain(
+    p: &Profile,
+    what: &str,
+    candidate: Option<&(
+        Vec<f32>,
+        voice_analyzer_core::background::Background,
+        u64,
+    )>,
+    as_json: bool,
+) -> Result<u8, Error> {
+    let want = what.to_lowercase();
+    // Accept either a family name or a single feature.
+    let cols: Vec<(usize, &voice_analyzer_core::features::Column)> = features::interpretable()
+        .filter(|(_, c)| c.family.as_str() == want || c.name == want)
+        .collect();
+
+    if cols.is_empty() {
+        let families: Vec<&str> = voice_analyzer_core::features::Family::INTERPRETABLE
+            .iter()
+            .map(|f| f.as_str())
+            .collect();
+        return Err(Error::Unsupported(format!(
+            "no feature or family called '{what}'. Families: {}. \
+             Feature names appear in --stats and in the analysis output.",
+            families.join(", ")
+        )));
+    }
+
+    if as_json {
+        let rows: Vec<_> = cols
+            .iter()
+            .filter_map(|(i, c)| {
+                let st = p.feature(&c.name)?;
+                Some(json!({
+                    "feature": c.name, "family": c.family.as_str(), "unit": c.unit,
+                    "author_mean": st.mean, "author_sd": st.sd,
+                    "author_p10": st.p10, "author_p50": st.p50, "author_p90": st.p90,
+                    "yours": candidate.map(|(v, _, _)| v.get(*i).copied().unwrap_or(0.0)),
+                }))
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({"profile": p.name, "features": rows}))?
+        );
+        return Ok(OK);
+    }
+
+    println!("profile      {}", p.name);
+    println!("explaining   {what}\n");
+    match candidate {
+        Some((v, _, words)) => {
+            println!("candidate    {} words\n", thousands(*words));
+            println!(
+                "  {:<26} {:>10} {:>10} {:>18}  {}",
+                "FEATURE", "YOURS", "AUTHOR", "AUTHOR 10-90", "UNIT"
+            );
+            for (i, c) in &cols {
+                let Some(st) = p.feature(&c.name) else { continue };
+                let mine = v.get(*i).copied().unwrap_or(0.0) as f64;
+                let inside = mine >= st.p10 && mine <= st.p90;
+                println!(
+                    "  {:<26} {:>10.3} {:>10.3} {:>8.3}..{:<8.3} {} {}",
+                    c.name,
+                    mine,
+                    st.mean,
+                    st.p10,
+                    st.p90,
+                    if inside { "in range " } else { "OUT      " },
+                    c.unit
+                );
+            }
+        }
+        None => {
+            println!(
+                "  {:<26} {:>10} {:>10} {:>18}  {}",
+                "FEATURE", "MEAN", "SD", "10th-90th", "UNIT"
+            );
+            for (_, c) in &cols {
+                let Some(st) = p.feature(&c.name) else { continue };
+                println!(
+                    "  {:<26} {:>10.3} {:>10.3} {:>8.3}..{:<8.3}  {}",
+                    c.name, st.mean, st.sd, st.p10, st.p90, c.unit
+                );
+            }
+            println!("\n  Pass -a <file> to see a candidate's values against these.");
+        }
+    }
+    Ok(OK)
+}

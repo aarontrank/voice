@@ -1,0 +1,12 @@
+[package]
+name = "build-background"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+# Needs the tagger (stage 1's output) but not the background corpus, which is
+# what it produces.
+voice_analyzer_core = { path = "../../crates/core", default-features = false, features = ["embedded-model"] }
+serde_json = "1"
