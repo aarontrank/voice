@@ -51,11 +51,16 @@ fn build(label: &str) -> (Temp, store::Store, store::ProfileStore, profile::Prof
     let tg = tagger::embedded();
     let bg = background::Background::bootstrap().unwrap();
     for (path, tag) in [(essays, "essay"), (notes, "note")] {
-        ingest::ingest(&ps, &tg, &[path], &ingest::IngestOptions {
-            tags: vec![tag.to_string()],
-            recursive: true,
-            ..Default::default()
-        })
+        ingest::ingest(
+            &ps,
+            &tg,
+            &[path],
+            &ingest::IngestOptions {
+                tags: vec![tag.to_string()],
+                recursive: true,
+                ..Default::default()
+            },
+        )
         .unwrap();
     }
     let p = profile::rebuild_full(&ps, &Filter::default(), &bg, &tg).unwrap();
@@ -84,7 +89,8 @@ fn the_right_register_is_selected_and_it_changes_the_answer() {
     let (_t, _st, ps, p) = build("selection");
     let bg = background::Background::bootstrap().unwrap();
     let tg = tagger::embedded();
-    let cal = calibrate::recalibrate(&ps, &Filter::default(), &bg, calibrate::DEFAULT_SEED).unwrap();
+    let cal =
+        calibrate::recalibrate(&ps, &Filter::default(), &bg, calibrate::DEFAULT_SEED).unwrap();
 
     let text = NOTE.repeat(18);
     let doc = voice_analyzer_core::doc::Doc::from_raw(
@@ -165,9 +171,13 @@ fn verbatim_copying_is_capped_but_original_writing_is_not() {
     let (_t, _st, ps, p) = build("verbatim");
     let bg = background::Background::bootstrap().unwrap();
     let tg = tagger::embedded();
-    let cal = calibrate::recalibrate(&ps, &Filter::default(), &bg, calibrate::DEFAULT_SEED).unwrap();
+    let cal =
+        calibrate::recalibrate(&ps, &Filter::default(), &bg, calibrate::DEFAULT_SEED).unwrap();
     let index = voice_analyzer_core::verbatim::Index::load(&ps.dir.join("verbatim.bin"));
-    assert!(!index.is_empty(), "the verbatim index should have been built");
+    assert!(
+        !index.is_empty(),
+        "the verbatim index should have been built"
+    );
 
     let guards = score::Guards {
         verbatim: &index,
@@ -190,8 +200,48 @@ fn verbatim_copying_is_capped_but_original_writing_is_not() {
         )
     };
     let copied = run(&ESSAY.repeat(6));
+    let unguarded = score::score_document(
+        &ESSAY.repeat(6),
+        &voice_analyzer_core::normalize::Options::default(),
+        &p.stats(),
+        &bg,
+        Some(&cal.main),
+        &tg,
+        5,
+        score::DEFAULT_CHUNK_WORDS,
+        None,
+        calibrate::DEFAULT_SEED,
+        None,
+    );
+    assert_eq!(
+        copied.style_score, unguarded.style_score,
+        "copy detection changed the style metric"
+    );
+    assert!(copied.style_score >= copied.score);
+    let verified = score::score_and_verify(
+        &ESSAY.repeat(6),
+        &voice_analyzer_core::normalize::Options::default(),
+        &p.stats(),
+        &bg,
+        Some(&cal.main),
+        &tg,
+        5,
+        score::DEFAULT_CHUNK_WORDS,
+        None,
+        calibrate::DEFAULT_SEED,
+        Some(&guards),
+    );
+    let verification = verified.verify.unwrap();
+    assert_eq!(
+        verification.gap,
+        verification.score as i32 - copied.style_score.unwrap() as i32
+    );
     let v = copied.verbatim.expect("overlap should be measured");
-    assert!(v.share > 0.5, "a verbatim copy scored only {} overlap", v.share);
+    assert!(
+        v.share > 0.5,
+        "a verbatim copy scored only {} overlap",
+        v.share
+    );
     assert!(v.capped);
     assert!(
         copied.score.unwrap_or(100) <= voice_analyzer_core::verbatim::CAPPED_SCORE,
@@ -210,9 +260,17 @@ fn verbatim_copying_is_capped_but_original_writing_is_not() {
 #[test]
 fn the_idiolect_names_phrases_a_writer_could_adopt() {
     let (_t, _st, _ps, p) = build("idiolect");
-    assert!(!p.idiolect.signatures.is_empty(), "no signature phrases found");
+    assert!(
+        !p.idiolect.signatures.is_empty(),
+        "no signature phrases found"
+    );
     for s in p.idiolect.signatures.iter().take(10) {
-        assert!(s.docs >= 3, "'{}' appeared in only {} documents", s.text, s.docs);
+        assert!(
+            s.docs >= 3,
+            "'{}' appeared in only {} documents",
+            s.text,
+            s.docs
+        );
         // Bare function words are the function-word family's job, not this one.
         if !s.text.contains(' ') {
             assert!(

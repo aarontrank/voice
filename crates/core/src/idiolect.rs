@@ -32,6 +32,8 @@ pub struct Phrase {
     pub docs: u32,
     pub per_10k: f64,
     pub keyness: f64,
+    #[serde(default)]
+    pub content_marker: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -51,6 +53,7 @@ impl Idiolect {
 
 /// True when `outer` contains `inner` as a whole run of words, not merely as a
 /// substring — "the ratio" must not match inside "the rationale".
+#[cfg(test)]
 fn contains_phrase(outer: &str, inner: &str) -> bool {
     if outer.split(' ').count() <= inner.split(' ').count() {
         return false;
@@ -81,6 +84,7 @@ struct Counts {
     total: u64,
     counts: HashMap<String, u32>,
     docs: HashMap<String, u32>,
+    proper: std::collections::HashSet<String>,
 }
 
 impl Counts {
@@ -93,15 +97,54 @@ impl Counts {
     }
 }
 
+// The largest count among retained superphrases answers the old pairwise
+// existential test exactly. With n-grams bounded at five tokens, indexing every
+// contiguous subphrase is O(phrases), rather than O(phrases squared).
+fn collapse_nested(by_length: Vec<Phrase>) -> Vec<Phrase> {
+    let mut parent_counts: HashMap<String, u32> = HashMap::new();
+    let mut kept = Vec::new();
+    for cand in by_length {
+        if parent_counts
+            .get(&cand.text)
+            .is_some_and(|n| (cand.count as f64) < (*n as f64) * 1.5)
+        {
+            continue;
+        }
+        let words: Vec<_> = cand.text.split(' ').collect();
+        for start in 0..words.len() {
+            for end in start + 1..=words.len() {
+                let count = parent_counts
+                    .entry(words[start..end].join(" "))
+                    .or_default();
+                *count = (*count).max(cand.count);
+            }
+        }
+        kept.push(cand);
+    }
+    kept
+}
+
 pub fn build(store: &ProfileStore, bg: &Background, tagger: &Tagger<'_>) -> Result<Idiolect> {
-    let docs = store.manifest.list(&Filter::default())?;
-    let opts = crate::normalize::Options::default();
+    build_filtered(store, bg, tagger, &Filter::default())
+}
+
+pub fn build_filtered(
+    store: &ProfileStore,
+    bg: &Background,
+    tagger: &Tagger<'_>,
+    filter: &Filter,
+) -> Result<Idiolect> {
+    let docs = store.manifest.list(filter)?;
     let mut c = Counts::default();
     for d in &docs {
-        let Ok(text) = store.read_text(&d.sha, &d.ext) else {
-            continue;
-        };
-        let doc = Doc::from_raw(&text, &opts, tagger);
+        let doc = crate::parsed_cache::load(store, d, tagger)?;
+        for s in &doc.sentences {
+            for (token, tag) in s.tokens.iter().zip(&s.tags) {
+                if tagger.tag_name(*tag).starts_with("NNP") {
+                    c.proper.insert(token.to_lowercase());
+                }
+            }
+        }
         c.add_doc(&doc);
     }
     Ok(from_counts(&c, bg))
@@ -142,6 +185,7 @@ fn from_counts(c: &Counts, bg: &Background) -> Idiolect {
             docs,
             per_10k: *count as f64 * 10_000.0 / mine_total,
             keyness: g,
+            content_marker: text.split_whitespace().any(|t| c.proper.contains(t)),
         });
     }
     signatures.sort_by(|a, b| {
@@ -170,18 +214,7 @@ fn from_counts(c: &Counts, bg: &Background) -> Idiolect {
                     .unwrap_or(std::cmp::Ordering::Equal),
             )
     });
-    let mut kept: Vec<Phrase> = Vec::new();
-    for cand in by_length.into_iter() {
-        let subsumed = kept.iter().any(|k| {
-            contains_phrase(&k.text, &cand.text)
-                // A shorter form survives only if it appears meaningfully often
-                // outside the longer one.
-                && (cand.count as f64) < (k.count as f64) * 1.5
-        });
-        if !subsumed {
-            kept.push(cand);
-        }
-    }
+    let mut kept = collapse_nested(by_length);
     kept.sort_by(|a, b| {
         b.keyness
             .partial_cmp(&a.keyness)
@@ -251,7 +284,12 @@ pub fn compare(doc: &Doc, idio: &Idiolect, bg: &Background) -> PhraseReport {
         return out;
     }
 
-    for s in idio.signatures.iter().take(25) {
+    for s in idio
+        .signatures
+        .iter()
+        .filter(|s| !s.content_marker)
+        .take(25)
+    {
         let used = mine.get(&s.text).copied().unwrap_or(0);
         if used == 0 && s.per_10k >= 1.0 {
             out.missing_signatures.push(PhraseFinding {
@@ -297,10 +335,7 @@ pub fn compare(doc: &Doc, idio: &Idiolect, bg: &Background) -> PhraseReport {
         if bg_count < 10 {
             continue;
         }
-        let author_uses = idio
-            .signatures
-            .iter()
-            .any(|s| s.text == *phrase);
+        let author_uses = idio.signatures.iter().any(|s| s.text == *phrase);
         if author_uses {
             continue;
         }
@@ -350,7 +385,11 @@ mod tests {
         assert!(
             many.signatures.iter().any(|s| s.text.contains("shebang")),
             "got: {:?}",
-            many.signatures.iter().take(5).map(|s| &s.text).collect::<Vec<_>>()
+            many.signatures
+                .iter()
+                .take(5)
+                .map(|s| &s.text)
+                .collect::<Vec<_>>()
         );
     }
 
@@ -385,5 +424,66 @@ mod tests {
         assert!(idio.is_empty());
         let rep = compare(&doc_of(""), &idio, &bg);
         assert!(rep.missing_signatures.is_empty() && rep.unlike_author.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod collapse_tests {
+    use super::*;
+    #[test]
+    fn indexed_collapse_matches_pairwise_reference_including_count_boundary() {
+        let mut phrases = Vec::new();
+        for length in 1..=5 {
+            for offset in 0..25 {
+                let text = (offset..offset + length)
+                    .map(|i| format!("word{i}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                phrases.push(Phrase {
+                    text,
+                    count: ((offset * 17 + length * 13) % 80 + 1) as u32,
+                    docs: 5,
+                    per_10k: 1.0,
+                    keyness: offset as f64,
+                    content_marker: false,
+                });
+            }
+        }
+        for (text, count) in [
+            ("rare border phrase", 2),
+            ("border phrase", 3),
+            ("rare border", 2),
+        ] {
+            phrases.push(Phrase {
+                text: text.into(),
+                count,
+                docs: 2,
+                per_10k: 1.0,
+                keyness: 100.0,
+                content_marker: false,
+            });
+        }
+        phrases.sort_by(|a, b| {
+            b.text
+                .split(' ')
+                .count()
+                .cmp(&a.text.split(' ').count())
+                .then(b.keyness.total_cmp(&a.keyness))
+        });
+        let mut reference: Vec<Phrase> = Vec::new();
+        for cand in &phrases {
+            if !reference.iter().any(|k| {
+                contains_phrase(&k.text, &cand.text) && (cand.count as f64) < k.count as f64 * 1.5
+            }) {
+                reference.push(cand.clone());
+            }
+        }
+        assert_eq!(
+            collapse_nested(phrases)
+                .iter()
+                .map(|p| &p.text)
+                .collect::<Vec<_>>(),
+            reference.iter().map(|p| &p.text).collect::<Vec<_>>()
+        );
     }
 }

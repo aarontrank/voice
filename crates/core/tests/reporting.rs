@@ -36,16 +36,23 @@ fn fixture(label: &str) -> (Temp, profile::Profile, calibrate::Calibration) {
     let corpus = dir.join("corpus");
     std::fs::create_dir_all(&corpus).unwrap();
     for i in 0..14 {
-        let body: String = (0..4).map(|k| format!("Entry {i}.{k}. {VOICE}\n\n")).collect();
+        let body: String = (0..4)
+            .map(|k| format!("Entry {i}.{k}. {VOICE}\n\n"))
+            .collect();
         std::fs::write(corpus.join(format!("d{i:03}.md")), body).unwrap();
     }
     let st = store::Store::open(Some(dir.join("store"))).unwrap();
     let ps = st.create_profile("subject").unwrap();
     let tg = tagger::embedded();
-    ingest::ingest(&ps, &tg, &[corpus], &ingest::IngestOptions {
-        recursive: true,
-        ..Default::default()
-    })
+    ingest::ingest(
+        &ps,
+        &tg,
+        &[corpus],
+        &ingest::IngestOptions {
+            recursive: true,
+            ..Default::default()
+        },
+    )
     .unwrap();
     let p = profile::rebuild(&ps, &Filter::default()).unwrap();
     let bg = background::Background::bootstrap().unwrap();
@@ -65,19 +72,42 @@ fn fixture(label: &str) -> (Temp, profile::Profile, calibrate::Calibration) {
     (t, p, cal)
 }
 
-fn run(text: &str, p: &profile::Profile, cal: &calibrate::Calibration, verify: bool) -> score::Scored {
+fn run(
+    text: &str,
+    p: &profile::Profile,
+    cal: &calibrate::Calibration,
+    verify: bool,
+) -> score::Scored {
     let bg = background::Background::bootstrap().unwrap();
     let tg = tagger::embedded();
     let (opts, stats) = (normalize::Options::default(), p.stats());
     if verify {
         score::score_and_verify(
-            text, &opts, &stats, &bg, Some(cal), &tg, 20,
-            score::DEFAULT_CHUNK_WORDS, None, calibrate::DEFAULT_SEED, None,
+            text,
+            &opts,
+            &stats,
+            &bg,
+            Some(cal),
+            &tg,
+            20,
+            score::DEFAULT_CHUNK_WORDS,
+            None,
+            calibrate::DEFAULT_SEED,
+            None,
         )
     } else {
         score::score_document(
-            text, &opts, &stats, &bg, Some(cal), &tg, 20,
-            score::DEFAULT_CHUNK_WORDS, None, calibrate::DEFAULT_SEED, None,
+            text,
+            &opts,
+            &stats,
+            &bg,
+            Some(cal),
+            &tg,
+            20,
+            score::DEFAULT_CHUNK_WORDS,
+            None,
+            calibrate::DEFAULT_SEED,
+            None,
         )
     }
 }
@@ -88,13 +118,18 @@ fn every_deviation_carries_an_instruction() {
     let r = run(&format!("{FOREIGN}\n\n{FOREIGN}"), &p, &cal, false);
     assert!(!r.distances.top_deviations.is_empty());
     for d in &r.distances.top_deviations {
-        let fix = d.fix.as_ref().unwrap_or_else(|| panic!("{} had no fix", d.feature));
+        let fix = d
+            .fix
+            .as_ref()
+            .unwrap_or_else(|| panic!("{} had no fix", d.feature));
         assert!(fix.len() > 20, "{} got a stub fix: {fix}", d.feature);
         // A directive has to say which way to move, or it is just a restatement.
-        let directional = ["Cut", "Reduce", "Increase", "Too", "more", "fewer", "shorter",
-                           "longer", "Vary", "Break", "Split", "Rewrite", "Use", "author"]
-            .iter()
-            .any(|w| fix.contains(w));
+        let directional = [
+            "Cut", "Reduce", "Increase", "Too", "more", "fewer", "shorter", "longer", "Vary",
+            "Break", "Split", "Rewrite", "Use", "author",
+        ]
+        .iter()
+        .any(|w| fix.contains(w));
         assert!(directional, "{} fix is not directional: {fix}", d.feature);
     }
 }
@@ -103,7 +138,10 @@ fn every_deviation_carries_an_instruction() {
 fn next_actions_are_present_and_bounded() {
     let (_t, p, cal) = fixture("actions");
     let r = run(&format!("{FOREIGN}\n\n{FOREIGN}"), &p, &cal, false);
-    assert!(!r.next_actions.is_empty(), "a badly off-voice draft got no actions");
+    assert!(
+        !r.next_actions.is_empty(),
+        "a badly off-voice draft got no actions"
+    );
     assert!(r.next_actions.len() <= 5);
     let mut sorted = r.next_actions.clone();
     sorted.sort();
@@ -118,7 +156,11 @@ fn the_heat_map_finds_an_off_voice_passage() {
     let (_t, p, cal) = fixture("heat");
     let mixed = format!("{VOICE}\n\n{VOICE}\n\n{FOREIGN}\n\n{VOICE}\n\n{VOICE}");
     let r = run(&mixed, &p, &cal, false);
-    assert!(r.chunks.len() >= 3, "expected several passages, got {}", r.chunks.len());
+    assert!(
+        r.chunks.len() >= 3,
+        "expected several passages, got {}",
+        r.chunks.len()
+    );
     let worst = r.chunks.iter().map(|c| c.score).min().unwrap();
     let best = r.chunks.iter().map(|c| c.score).max().unwrap();
     assert!(
@@ -128,15 +170,20 @@ fn the_heat_map_finds_an_off_voice_passage() {
 }
 
 #[test]
-fn short_documents_still_get_a_confidence_interval() {
+fn short_documents_label_passage_interval_separately() {
     // Regression guard: at a fixed 400-word window a 500-word draft yielded two
     // passages, and the bootstrap needs three — so the interval went missing
     // exactly where uncertainty is highest.
     let (_t, p, cal) = fixture("ci");
     let r = run(&format!("{VOICE}\n\n{VOICE}"), &p, &cal, false);
     assert!(r.distances.words < 250, "fixture should be short");
-    assert!(r.ci95.is_some(), "no interval on a short document");
-    let ci = r.ci95.unwrap();
+    assert!(
+        r.ci95.is_none(),
+        "passage CI must not masquerade as document uncertainty"
+    );
+    let ci = r
+        .passage_mean_ci95
+        .expect("no passage interval on a short document");
     assert!(ci[0] <= ci[1]);
 }
 
@@ -145,6 +192,8 @@ fn verify_reports_a_verdict_and_holds_for_genuine_text() {
     let (_t, p, cal) = fixture("verify");
     let r = run(&format!("Entry 99. {VOICE}\n\n{VOICE}"), &p, &cal, true);
     let v = r.verify.expect("verify should run");
+    assert_eq!(v.measure, "uncapped_style_score");
+    assert_eq!(v.gap, v.score as i32 - r.style_score.unwrap() as i32);
     assert_ne!(v.seed, calibrate::DEFAULT_SEED, "must use a different draw");
     assert!(
         matches!(v.verdict, "holds" | "soft" | "overfit"),
@@ -225,16 +274,23 @@ fn fixture_foreign(label: &str) -> (Temp, profile::Profile, calibrate::Calibrati
     let corpus = dir.join("corpus");
     std::fs::create_dir_all(&corpus).unwrap();
     for i in 0..14 {
-        let body: String = (0..4).map(|k| format!("Section {i}.{k}. {FOREIGN}\n\n")).collect();
+        let body: String = (0..4)
+            .map(|k| format!("Section {i}.{k}. {FOREIGN}\n\n"))
+            .collect();
         std::fs::write(corpus.join(format!("d{i:03}.md")), body).unwrap();
     }
     let st = store::Store::open(Some(dir.join("store"))).unwrap();
     let ps = st.create_profile("rival").unwrap();
     let tg = tagger::embedded();
-    ingest::ingest(&ps, &tg, &[corpus], &ingest::IngestOptions {
-        recursive: true,
-        ..Default::default()
-    })
+    ingest::ingest(
+        &ps,
+        &tg,
+        &[corpus],
+        &ingest::IngestOptions {
+            recursive: true,
+            ..Default::default()
+        },
+    )
     .unwrap();
     let p = profile::rebuild(&ps, &Filter::default()).unwrap();
     let bg = background::Background::bootstrap().unwrap();

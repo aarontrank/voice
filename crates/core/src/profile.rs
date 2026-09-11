@@ -334,14 +334,11 @@ pub fn rebuild_full(
     tagger: &crate::tagger::Tagger<'_>,
 ) -> Result<Profile> {
     let mut p = rebuild(store, filter)?;
-    p.idiolect = crate::idiolect::build(store, bg, tagger)?;
+    p.idiolect = crate::idiolect::build_filtered(store, bg, tagger, filter)?;
 
     let mut index = crate::verbatim::Index::default();
-    let opts = crate::normalize::Options::default();
     for d in store.manifest.list(filter)? {
-        if let Ok(text) = store.read_text(&d.sha, &d.ext) {
-            index.add(&crate::doc::Doc::from_raw(&text, &opts, tagger));
-        }
+        index.add(&crate::parsed_cache::load(store, &d, tagger)?);
     }
     index.finish();
     let mut overlaps = index.self_overlaps();
@@ -373,7 +370,10 @@ mod tests {
         // A 10,000-word document saying 10.0 should dominate a 100-word outlier.
         let vals = vec![(10.0, 10_000.0), (100.0, 100.0)];
         let m = weighted_mean(&vals);
-        assert!(m < 12.0, "weighted mean was pulled too far by the short doc: {m}");
+        assert!(
+            m < 12.0,
+            "weighted mean was pulled too far by the short doc: {m}"
+        );
         let unweighted = (10.0 + 100.0) / 2.0;
         assert!(m < unweighted / 4.0);
     }

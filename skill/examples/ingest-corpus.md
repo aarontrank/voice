@@ -19,7 +19,7 @@ voice_analyzer -p aaron -i ~/writing/posts    --recursive --tag blog
 voice_analyzer -p aaron -i ~/mail/sent        --recursive --tag email
 ```
 
-Tag as you go. Retagging later means re-ingesting, and registers are what stop an
+Tag as you go, or update metadata with `--batch`. Registers are what stop an
 email being judged against essays.
 
 Quoted replies and block quotes are stripped by default. Leave that alone unless

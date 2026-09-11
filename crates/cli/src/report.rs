@@ -2,10 +2,10 @@
 //! asked for it explicitly.
 
 use serde_json::json;
+use voice_analyzer_core::calibrate::Calibration;
 use voice_analyzer_core::error::Error;
 use voice_analyzer_core::features::{self, Family};
 use voice_analyzer_core::ingest::IngestReport;
-use voice_analyzer_core::calibrate::Calibration;
 use voice_analyzer_core::profile::Profile;
 use voice_analyzer_core::store::manifest::Filter;
 use voice_analyzer_core::store::{ProfileStore, Store};
@@ -49,7 +49,10 @@ pub fn list(store: &Store, as_json: bool) -> Result<u8, Error> {
         println!("store: {}", store.root().display());
         return Ok(OK);
     }
-    println!("{:<20} {:>7} {:>12}  {}", "PROFILE", "DOCS", "WORDS", "BUILT");
+    println!(
+        "{:<20} {:>7} {:>12}  {}",
+        "PROFILE", "DOCS", "WORDS", "BUILT"
+    );
     for (n, d, w, b) in rows {
         println!(
             "{:<20} {:>7} {:>12}  {}",
@@ -164,7 +167,10 @@ pub fn ingest(
                 );
             }
             let blocks = features::N_FEATURES - features::N_SCALAR;
-            let nonzero = v[features::N_SCALAR..].iter().filter(|x| **x != 0.0).count();
+            let nonzero = v[features::N_SCALAR..]
+                .iter()
+                .filter(|x| **x != 0.0)
+                .count();
             println!(
                 "    [{} comparison columns, {} non-zero]\n",
                 blocks, nonzero
@@ -316,8 +322,14 @@ pub fn stats(
         if c.usable {
             println!("  ROC-AUC          {:.3}  ({})", c.auc, c.quality());
             println!("  equal-error rate {:.3}", c.eer);
-            println!("  pass mark        {}  (25th percentile of the author's own documents)", c.recommended_threshold);
-            println!("  5% false-accept  {}   1% false-accept  {}", c.score_at_far5, c.score_at_far1);
+            println!(
+                "  pass mark        {}  (25th percentile of the author's own documents)",
+                c.recommended_threshold
+            );
+            println!(
+                "  5% false-accept  {}   1% false-accept  {}",
+                c.score_at_far5, c.score_at_far1
+            );
             println!("  own-score spread {:.3}", c.genuine_sd);
         } else {
             println!("  UNUSABLE — no score will be produced");
@@ -329,7 +341,13 @@ pub fn stats(
 
     if !p.idiolect.signatures.is_empty() {
         println!("\nSIGNATURE PHRASES  (used far more than writing in general)");
-        for s in p.idiolect.signatures.iter().take(15) {
+        for s in p
+            .idiolect
+            .signatures
+            .iter()
+            .filter(|s| !s.content_marker)
+            .take(15)
+        {
             println!(
                 "  {:<34} {:>5.1}/10k  in {} documents",
                 format!("\"{}\"", voice_analyzer_core::idiolect::readable(&s.text)),
@@ -337,9 +355,29 @@ pub fn stats(
                 s.docs
             );
         }
+        let names: Vec<_> = p
+            .idiolect
+            .signatures
+            .iter()
+            .filter(|s| s.content_marker)
+            .take(10)
+            .map(|s| voice_analyzer_core::idiolect::readable(&s.text))
+            .collect();
+        if !names.is_empty() {
+            println!(
+                "\nCONTENT / NAME MARKERS (excluded from style advice)\n  {}",
+                names.join(", ")
+            );
+        }
         if !p.idiolect.anti.is_empty() {
             println!("\nNEVER USED  (common elsewhere, absent here)");
-            let sample: Vec<&str> = p.idiolect.anti.iter().take(18).map(|s| s.as_str()).collect();
+            let sample: Vec<&str> = p
+                .idiolect
+                .anti
+                .iter()
+                .take(18)
+                .map(|s| s.as_str())
+                .collect();
             println!("  {}", sample.join(", "));
         }
     }
@@ -367,7 +405,9 @@ pub fn stats(
     // and character-gram blocks are thousands of columns that exist to be
     // compared, not read; dumping them would bury the ones a person can act on.
     for (_, col) in features::interpretable() {
-        let Some(s) = p.feature(&col.name) else { continue };
+        let Some(s) = p.feature(&col.name) else {
+            continue;
+        };
         let fam = col.family.as_str();
         if fam != current {
             println!("\n  {}", fam.to_uppercase());
@@ -421,7 +461,10 @@ pub fn background_stats(store: &Store, as_json: bool) -> Result<u8, Error> {
     println!("documents    {}", thousands(bg.stats.docs as u64));
     println!("words        {}", thousands(bg.stats.words));
     println!("authors      {} (lower bound)", bg.stats.authors);
-    println!("impostors    {} vectors available for §8.3", bg.impostors.rows());
+    println!(
+        "impostors    {} vectors available for §8.3",
+        bg.impostors.rows()
+    );
     if notes.is_empty() {
         println!("\nadequate for scoring");
     } else {
@@ -473,10 +516,15 @@ pub fn analyze(
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
-                "schema": "voice_analyzer.analysis/1",
+                "schema": "voice_analyzer.analysis/2",
                 "profile": p.name,
                 "candidate": path.to_string_lossy(),
                 "score": r.score,
+                "style_score": r.style_score,
+                "copy_penalty": r.copy_penalty,
+                "passage_mean_ci95": r.passage_mean_ci95,
+                "register_selection": r.register_selection,
+                "comparison_basis": "uncapped_style_score_same_register",
                 "ci95": r.ci95,
                 "confidence": r.confidence,
                 "threshold": r.threshold,
@@ -497,7 +545,7 @@ pub fn analyze(
                 "verify": r.verify,
                 "against": rivals.iter().map(|(n, s)| json!({"profile": n, "score": s}))
                     .collect::<Vec<_>>(),
-                "discrimination": voice_analyzer_core::score::discrimination(r.score, rivals).map(|(m, v)| json!({
+                "discrimination": voice_analyzer_core::score::discrimination(r.style_score, rivals).map(|(m, v)| json!({
                     "margin": m, "verdict": v
                 })),
                 "calibration": cal.map(|c| json!({
@@ -511,10 +559,15 @@ pub fn analyze(
                 "background": {
                     "is_bootstrap": d.background_is_bootstrap,
                     "docs": bg.stats.docs,
+                    "limitations": bg.adequacy(),
                 },
             }))?
         );
-        return Ok(if below_floor && r.score.is_none() { 3 } else { OK });
+        return Ok(if below_floor && r.score.is_none() {
+            3
+        } else {
+            OK
+        });
     }
 
     println!("candidate    {}", path.display());
@@ -525,12 +578,14 @@ pub fn analyze(
         thousands(p.word_count)
     );
     println!("length       {} words", thousands(d.words));
+    if let Some(selection) = &r.register_selection {
+        println!("selection    {selection}");
+    }
     match (&r.register_used, r.register_calibrated) {
         (Some(t), true) => println!("register     {t} (own calibration)"),
-        (Some(t), false) => println!(
-            "register     {t} (profile calibration — this register has too few documents \
-             for its own)"
-        ),
+        (Some(t), false) => {
+            println!("register     {t} (no usable register calibration; diagnostics only)")
+        }
         (None, _) => println!("register     whole profile"),
     }
     println!();
@@ -539,20 +594,29 @@ pub fn analyze(
         Some(s) => {
             println!("SCORE  {s}/100   confidence: {}", r.confidence);
             println!("       [{:<34}]", "=".repeat((s as usize) / 3));
-            if let Some(ci) = r.ci95 {
-                println!("       95% interval {}..{} across passages", ci[0], ci[1]);
+            if let Some(style) = r.style_score {
+                println!(
+                    "       uncapped style score: {style}; copying penalty: {}",
+                    r.copy_penalty.unwrap_or(0)
+                );
+            }
+            if let Some(ci) = r.passage_mean_ci95 {
+                println!(
+                    "       95% bootstrap interval of mean passage scores: {}..{}",
+                    ci[0], ci[1]
+                );
             }
             if let Some(t) = r.threshold {
                 println!(
                     "       pass mark {t} — {}",
-                    if r.passed == Some(true) { "PASSED" } else { "not reached" }
+                    if r.passed == Some(true) {
+                        "PASSED"
+                    } else {
+                        "not reached"
+                    }
                 );
             }
-            println!(
-                "\n       A calibrated probability, not a similarity percentage: {s} means\n\
-                 \x20      roughly a {s}% chance this came from that voice, given how much the\n\
-                 \x20      author's own documents vary and how other writers score."
-            );
+            println!("       Scores are model estimates, not evidence of authorship; copying penalties affect SCORE only.");
             if r.generic_prose {
                 println!(
                     "\n       WARNING: this also scores well against unrelated writers. It is\n\
@@ -585,8 +649,12 @@ pub fn analyze(
             _ => "OVERFIT — the score collapsed under resampling; do not trust this draft",
         };
         println!(
-            "\nVERIFY  reseeded score {} ({:+}), tolerance +/-{}\n        {verdict}",
+            "\nVERIFY  reseeded uncapped style score {} ({:+}), tolerance +/-{}\n        {verdict}",
             v.score, v.gap, v.tolerance
+        );
+        println!(
+            "        style threshold met on both draws: {}",
+            v.threshold_holds
         );
     }
 
@@ -596,10 +664,11 @@ pub fn analyze(
             println!(
                 "  {:<20} {}",
                 name,
-                s.map(|v| format!("{v}/100")).unwrap_or_else(|| "no score".into())
+                s.map(|v| format!("{v}/100"))
+                    .unwrap_or_else(|| "no score".into())
             );
         }
-        match voice_analyzer_core::score::discrimination(r.score, rivals) {
+        match voice_analyzer_core::score::discrimination(r.style_score, rivals) {
             Some((margin, "weak")) => println!(
                 "  margin {margin} — WEAK. This text matches other profiles nearly as well,\n\
                  \x20 which means it is scoring on being unremarkable rather than on being\n\
@@ -632,19 +701,33 @@ pub fn analyze(
         if !ph.overused.is_empty() {
             println!("\nOVERUSED SIGNATURES  (this is what pastiche looks like)");
             for f in &ph.overused {
-                println!("  \"{}\" x{} — {}", voice_analyzer_core::idiolect::readable(&f.phrase), f.yours, f.note);
+                println!(
+                    "  \"{}\" x{} — {}",
+                    voice_analyzer_core::idiolect::readable(&f.phrase),
+                    f.yours,
+                    f.note
+                );
             }
         }
         if !ph.missing_signatures.is_empty() {
             println!("\nSIGNATURE PHRASES THE AUTHOR USES AND THIS DRAFT DOES NOT");
             for f in &ph.missing_signatures {
-                println!("  \"{}\" — {:.1} per 10k words", voice_analyzer_core::idiolect::readable(&f.phrase), f.author_per_10k);
+                println!(
+                    "  \"{}\" — {:.1} per 10k words",
+                    voice_analyzer_core::idiolect::readable(&f.phrase),
+                    f.author_per_10k
+                );
             }
         }
         if !ph.unlike_author.is_empty() {
             println!("\nWORDS THE AUTHOR NEVER USES");
             for f in &ph.unlike_author {
-                println!("  \"{}\" x{} — {}", voice_analyzer_core::idiolect::readable(&f.phrase), f.yours, f.note);
+                println!(
+                    "  \"{}\" x{} — {}",
+                    voice_analyzer_core::idiolect::readable(&f.phrase),
+                    f.yours,
+                    f.note
+                );
             }
         }
     }
@@ -715,9 +798,12 @@ pub fn analyze(
              own reading for better-grounded numbers (--build-background)."
         );
     }
-    Ok(if below_floor && r.score.is_none() { 3 } else { OK })
+    Ok(if below_floor && r.score.is_none() {
+        3
+    } else {
+        OK
+    })
 }
-
 
 pub fn compare(
     p: &Profile,
@@ -728,11 +814,15 @@ pub fn compare(
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
-                "schema": "voice_analyzer.compare/1",
+                "schema": "voice_analyzer.compare/2",
                 "profile": p.name,
                 "candidates": scored.iter().map(|(path, r)| json!({
                     "candidate": path.to_string_lossy(),
                     "score": r.score,
+                    "style_score": r.style_score,
+                    "copy_penalty": r.copy_penalty,
+                    "register_used": r.register_used,
+                    "register_selection": r.register_selection,
                     "words": r.distances.words,
                     "components": r.raw,
                     "families": r.distances.families,
@@ -743,7 +833,10 @@ pub fn compare(
     }
 
     println!("profile      {}\n", p.name);
-    println!("{:<40} {:>7} {:>10} {:>12}", "CANDIDATE", "SCORE", "WORDS", "DEVIATION");
+    println!(
+        "{:<40} {:>7} {:>10} {:>12}",
+        "CANDIDATE", "SCORE", "WORDS", "DEVIATION"
+    );
     for (path, r) in scored {
         let name = path
             .file_name()
@@ -763,7 +856,10 @@ pub fn compare(
     if scored.len() == 2 {
         let (a, b) = (&scored[0].1, &scored[1].1);
         println!("\nWHERE THEY DIFFER  (deviation in the author's own sigmas)");
-        println!("  {:<16} {:>10} {:>10} {:>10}", "FAMILY", "FIRST", "SECOND", "DIFF");
+        println!(
+            "  {:<16} {:>10} {:>10} {:>10}",
+            "FAMILY", "FIRST", "SECOND", "DIFF"
+        );
         let mut rows: Vec<(String, f64, f64)> = Vec::new();
         for fa in &a.distances.families {
             if let Some(fb) = b.distances.families.iter().find(|f| f.family == fa.family) {
@@ -795,11 +891,7 @@ pub fn compare(
 pub fn explain(
     p: &Profile,
     what: &str,
-    candidate: Option<&(
-        Vec<f32>,
-        voice_analyzer_core::background::Background,
-        u64,
-    )>,
+    candidate: Option<&(Vec<f32>, voice_analyzer_core::background::Background, u64)>,
     as_json: bool,
 ) -> Result<u8, Error> {
     let want = what.to_lowercase();
@@ -850,7 +942,9 @@ pub fn explain(
                 "FEATURE", "YOURS", "AUTHOR", "AUTHOR 10-90", "UNIT"
             );
             for (i, c) in &cols {
-                let Some(st) = p.feature(&c.name) else { continue };
+                let Some(st) = p.feature(&c.name) else {
+                    continue;
+                };
                 let mine = v.get(*i).copied().unwrap_or(0.0) as f64;
                 let inside = mine >= st.p10 && mine <= st.p90;
                 println!(
@@ -871,7 +965,9 @@ pub fn explain(
                 "FEATURE", "MEAN", "SD", "10th-90th", "UNIT"
             );
             for (_, c) in &cols {
-                let Some(st) = p.feature(&c.name) else { continue };
+                let Some(st) = p.feature(&c.name) else {
+                    continue;
+                };
                 println!(
                     "  {:<26} {:>10.3} {:>10.3} {:>8.3}..{:<8.3}  {}",
                     c.name, st.mean, st.sd, st.p10, st.p90, c.unit

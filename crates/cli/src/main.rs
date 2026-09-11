@@ -33,12 +33,34 @@ struct Cli {
     #[arg(short = 'i', long, num_args = 1.., value_name = "PATH")]
     ingest: Vec<PathBuf>,
 
-    /// Score a file against a profile (implemented in M3)
+    /// Stage ingest/replace/remove as a recoverable batch; rebuild once
+    #[arg(long, conflicts_with_all = ["ingest", "forget", "rebuild"])]
+    batch: Option<PathBuf>,
+
+    /// Set a profile's default register; 'whole' or 'auto' are also accepted
+    #[arg(long)]
+    default_register: Option<String>,
+
+    /// Explicitly choose the nearest register (overrides the profile default)
+    #[arg(long, conflicts_with = "tag")]
+    auto_register: bool,
+
+    /// Evaluate every held-out book group against the profiles in --against (JSON)
+    #[arg(long, requires = "against", conflicts_with_all = ["auto_register", "analyze", "compare"])]
+    evaluate_groups: bool,
+
+    /// Score a file against a profile
     #[arg(short = 'a', long, value_name = "PATH")]
     analyze: Option<PathBuf>,
 
     /// Profile to use
-    #[arg(short = 'p', long, value_name = "NAME", env = "VOICE_PROFILE", default_value = "default")]
+    #[arg(
+        short = 'p',
+        long,
+        value_name = "NAME",
+        env = "VOICE_PROFILE",
+        default_value = "default"
+    )]
     profile: String,
 
     /// List profiles
@@ -258,7 +280,11 @@ fn run(cli: &Cli) -> Result<u8, Error> {
             println!("\nself-test passed ({} checks)", report.checks.len());
             EXIT_OK
         } else {
-            eprintln!("\nself-test FAILED: {} of {} checks", report.failures(), report.checks.len());
+            eprintln!(
+                "\nself-test FAILED: {} of {} checks",
+                report.failures(),
+                report.checks.len()
+            );
             EXIT_USAGE
         });
     }
@@ -267,15 +293,25 @@ fn run(cli: &Cli) -> Result<u8, Error> {
         return uninstall(cli);
     }
 
+    if cli.dry_run && cli.ingest.is_empty() && cli.batch.is_none() {
+        return Err(Error::Unsupported(
+            "--dry-run requires --ingest or --batch".into(),
+        ));
+    }
     let st = store::Store::open(cli.data_dir.clone())?;
 
     if let Some(name) = &cli.create {
+        let _writer = voice_analyzer_core::batch::Lock::acquire(&st, name)?;
         st.create_profile(name)?;
-        println!("created profile '{name}' at {}", st.profile_dir(name).display());
+        println!(
+            "created profile '{name}' at {}",
+            st.profile_dir(name).display()
+        );
         return Ok(EXIT_OK);
     }
 
     if let Some(name) = &cli.delete {
+        let _writer = voice_analyzer_core::batch::Lock::acquire(&st, name)?;
         let ps = st.open_profile(name)?;
         let (docs, words) = ps.manifest.totals()?;
         drop(ps);
@@ -292,7 +328,11 @@ fn run(cli: &Cli) -> Result<u8, Error> {
         return report::background_stats(&st, cli.json);
     }
 
-    if let Some(dir) = cli.build_background.as_ref().or(cli.add_background.as_ref()) {
+    if let Some(dir) = cli
+        .build_background
+        .as_ref()
+        .or(cli.add_background.as_ref())
+    {
         let adding = cli.add_background.is_some();
         let tagger = tagger::embedded();
         let texts = background::read_dir_texts(dir)?;
@@ -324,7 +364,7 @@ fn run(cli: &Cli) -> Result<u8, Error> {
 
         let mut stats = background::build(
             &dir.display().to_string(),
-            vectors.rows(),
+            0, // Directory inputs carry no verified author identities.
             words,
             &vectors,
         );
@@ -357,12 +397,39 @@ fn run(cli: &Cli) -> Result<u8, Error> {
     // Import runs before the profile is opened: the whole point is that the
     // profile does not exist yet.
     if let Some(src) = &cli.import {
+        let _writer = voice_analyzer_core::batch::Lock::acquire(&st, &cli.profile)?;
         let n = voice_analyzer_core::bundle::import(&st, &cli.profile, src, cli.yes)?;
         println!("imported {} files into profile '{}'", n, cli.profile);
         println!("  run --rebuild if the bundle came from a different build");
         return Ok(EXIT_OK);
     }
 
+    if let Some(path) = &cli.batch {
+        let result = voice_analyzer_core::batch::run(
+            &st,
+            &cli.profile,
+            path,
+            cli.dry_run,
+            cli.seed,
+            cli.quiet,
+        )?;
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(EXIT_OK);
+    }
+
+    let _writer = if !cli.dry_run
+        && (!cli.ingest.is_empty()
+            || cli.forget.is_some()
+            || cli.rebuild
+            || cli.default_register.is_some())
+    {
+        Some(voice_analyzer_core::batch::Lock::acquire(
+            &st,
+            &cli.profile,
+        )?)
+    } else {
+        None
+    };
     // Everything below operates on a specific profile.
     let ps = match st.open_profile(&cli.profile) {
         Ok(p) => p,
@@ -378,6 +445,33 @@ fn run(cli: &Cli) -> Result<u8, Error> {
         }
         Err(e) => return Err(e),
     };
+
+    if let Some(tag) = &cli.default_register {
+        if tag != "whole" && tag != "auto" {
+            let p = profile::load(&ps)?
+                .ok_or_else(|| Error::Unsupported("ingest documents first".into()))?;
+            if p.register(tag).is_none() {
+                return Err(Error::Unsupported(format!("register '{tag}' is not ready")));
+            }
+        }
+        ps.manifest.set_meta("default_register", tag)?;
+        println!("default register: {tag}");
+        return Ok(EXIT_OK);
+    }
+
+    if cli.evaluate_groups {
+        let mut names = vec![cli.profile.clone()];
+        names.extend(cli.against.iter().cloned());
+        let register = cli
+            .tag
+            .first()
+            .cloned()
+            .or(ps.manifest.meta("default_register")?)
+            .unwrap_or_else(|| "whole".into());
+        let result = voice_analyzer_core::evaluate::groups(&st, &names, &register)?;
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(EXIT_OK);
+    }
 
     if let Some(dest) = &cli.export {
         let (n, bytes) = voice_analyzer_core::bundle::export(&ps, dest, cli.with_corpus)?;
@@ -400,7 +494,11 @@ fn run(cli: &Cli) -> Result<u8, Error> {
         let bg = background::Background::load(st.root())?;
         let tagger = tagger::embedded();
         profile::rebuild_full(&ps, &filter(cli), &bg, &tagger)?;
-        println!("forgot {} and rebuilt the profile", &sha[..16.min(sha.len())]);
+        calibrate::recalibrate(&ps, &filter(cli), &bg, cli.seed)?;
+        println!(
+            "forgot {} and rebuilt the profile",
+            &sha[..16.min(sha.len())]
+        );
         return Ok(EXIT_OK);
     }
 
@@ -416,7 +514,10 @@ fn run(cli: &Cli) -> Result<u8, Error> {
         );
         println!(
             "recalibrated: {} genuine / {} impostor points, AUC {:.3} ({})",
-            cal.main.n_genuine, cal.main.n_impostor, cal.main.auc, cal.main.quality()
+            cal.main.n_genuine,
+            cal.main.n_impostor,
+            cal.main.auc,
+            cal.main.quality()
         );
         for (tag, c) in &cal.registers {
             println!(
@@ -450,7 +551,17 @@ fn run(cli: &Cli) -> Result<u8, Error> {
         let r = ingest::ingest(&ps, &tagger, &cli.ingest, &opts)?;
         let (p, cal) = if cli.dry_run {
             (profile::load(&ps)?, None)
+        } else if r.added.is_empty() && r.too_short.is_empty() {
+            // Content-addressed re-ingestion must also be a computational no-op.
+            (
+                profile::load(&ps)?,
+                calibrate::load_fresh(&ps, &background::Background::load(st.root())?)?
+                    .map(|s| s.main),
+            )
         } else {
+            if !cli.quiet {
+                eprintln!("rebuilding profile and calibrating...");
+            }
             // §13.4: calibration is cheap enough to always be fresh, so the
             // score is never judged against a profile that no longer exists.
             let bg = background::Background::load(st.root())?;
@@ -467,14 +578,7 @@ fn run(cli: &Cli) -> Result<u8, Error> {
         })?;
         let bg = background::Background::load(st.root())?;
         let tagger = tagger::embedded();
-        let calset = calibrate::load(&ps)?;
-        let (cal, _) = match &calset {
-            Some(cs) => {
-                let (c, own) = cs.for_register(None);
-                (Some(c), own)
-            }
-            None => (None, false),
-        };
+        let calset = calibrate::load_fresh(&ps, &bg)?;
         let opts = normalize::Options {
             strip_quotes: !cli.no_strip_quotes,
             keep_code: cli.keep_code,
@@ -488,10 +592,34 @@ fn run(cli: &Cli) -> Result<u8, Error> {
         let mut scored = Vec::new();
         for path in &cli.compare {
             let text = read_candidate(path)?;
-            let r = score::score_document(
-                &text, &opts, &p.stats(), &bg, cal, &tagger, cli.top, cli.chunk,
-                cli.threshold, cli.seed, Some(&guards),
+            let (chosen, selection) = choose_register(cli, &ps, &p, &text, &opts, &tagger)?;
+            let stats = chosen
+                .as_deref()
+                .and_then(|t| p.register(t))
+                .map(|r| r.stats())
+                .unwrap_or_else(|| p.stats());
+            let cal = calset.as_ref().and_then(|cs| {
+                let (c, own) = cs.for_register(chosen.as_deref());
+                (chosen.is_none() || own).then_some(c)
+            });
+            let mut r = score::score_document(
+                &text,
+                &opts,
+                &stats,
+                &bg,
+                cal,
+                &tagger,
+                cli.top,
+                cli.chunk,
+                cli.threshold,
+                cli.seed,
+                Some(&guards),
             );
+            r.register_used = chosen;
+            r.register_selection = Some(selection);
+            r.register_calibrated = calset
+                .as_ref()
+                .is_some_and(|cs| cs.for_register(r.register_used.as_deref()).1);
             scored.push((path.clone(), r));
         }
         return report::compare(&p, &scored, cli.json);
@@ -523,7 +651,8 @@ fn run(cli: &Cli) -> Result<u8, Error> {
     }
 
     if cli.stats {
-        let cs = calibrate::load(&ps)?;
+        let bg = background::Background::load(st.root())?;
+        let cs = calibrate::load_fresh(&ps, &bg)?;
         return report::stats(&ps, &filter(cli), cs.as_ref().map(|c| &c.main), cli.json);
     }
 
@@ -554,29 +683,9 @@ fn run(cli: &Cli) -> Result<u8, Error> {
             strip_quotes: !cli.no_strip_quotes,
             keep_code: cli.keep_code,
         };
-        let calset = calibrate::load(&ps)?;
+        let calset = calibrate::load_fresh(&ps, &bg)?;
 
-        // §7.3: pick the register to judge against. An explicit --tag wins;
-        // otherwise the nearest register by centroid, because scoring a short
-        // note against long-form prose measures the wrong thing.
-        let tagger_for_pick = tagger::embedded();
-        let probe = voice_analyzer_core::doc::Doc::from_raw(&text, &opts, &tagger_for_pick);
-        let probe_v = voice_analyzer_core::features::extract(&probe, &tagger_for_pick);
-        let chosen: Option<String> = if let Some(t) = cli.tag.first() {
-            if p.register(t).is_some() {
-                Some(t.clone())
-            } else {
-                eprintln!(
-                    "note: no register '{t}' in this profile (needs {} documents and {} words); \
-                     scoring against the whole profile",
-                    voice_analyzer_core::profile::REGISTER_MIN_DOCS,
-                    voice_analyzer_core::profile::REGISTER_MIN_WORDS
-                );
-                None
-            }
-        } else {
-            p.nearest_register(&probe_v).map(|r| r.tag.clone())
-        };
+        let (chosen, selection) = choose_register(cli, &ps, &p, &text, &opts, &tagger)?;
         let stats = match chosen.as_deref().and_then(|t| p.register(t)) {
             Some(r) => r.stats(),
             None => p.stats(),
@@ -584,7 +693,7 @@ fn run(cli: &Cli) -> Result<u8, Error> {
         let (cal_ref, own_cal) = match &calset {
             Some(cs) => {
                 let (c, own) = cs.for_register(chosen.as_deref());
-                (Some(c), own)
+                ((chosen.is_none() || own).then_some(c), own)
             }
             None => (None, false),
         };
@@ -605,16 +714,35 @@ fn run(cli: &Cli) -> Result<u8, Error> {
         let g = Some(&guards);
         let mut scored = if cli.verify {
             score::score_and_verify(
-                &text, &opts, &stats, &bg, cal_ref, &tagger, top, cli.chunk,
-                cli.threshold, cli.seed, g,
+                &text,
+                &opts,
+                &stats,
+                &bg,
+                cal_ref,
+                &tagger,
+                top,
+                cli.chunk,
+                cli.threshold,
+                cli.seed,
+                g,
             )
         } else {
             score::score_document(
-                &text, &opts, &stats, &bg, cal_ref, &tagger, top, cli.chunk,
-                cli.threshold, cli.seed, g,
+                &text,
+                &opts,
+                &stats,
+                &bg,
+                cal_ref,
+                &tagger,
+                top,
+                cli.chunk,
+                cli.threshold,
+                cli.seed,
+                g,
             )
         };
-        scored.register_used = chosen;
+        scored.register_selection = Some(selection);
+        scored.register_used = chosen.clone();
         scored.register_calibrated = own_cal;
         let cal = cal_ref.cloned();
         // §8.7: a text that matches this profile and several others equally
@@ -628,19 +756,38 @@ fn run(cli: &Cli) -> Result<u8, Error> {
             let Some(op) = profile::load(&ops)? else {
                 continue;
             };
-            let ocal = calibrate::load(&ops)?;
+            let ocal = calibrate::load_fresh(&ops, &bg)?;
             let (oc, _) = match &ocal {
                 Some(cs) => {
-                    let (c, own) = cs.for_register(None);
-                    (Some(c), own)
+                    let (c, own) = cs.for_register(chosen.as_deref());
+                    ((chosen.is_none() || own).then_some(c), own)
                 }
                 None => (None, false),
             };
+            let other_stats = match chosen.as_deref() {
+                Some(t) => match op.register(t) {
+                    Some(r) => r.stats(),
+                    None => {
+                        rivals.push((other.clone(), None));
+                        continue;
+                    }
+                },
+                None => op.stats(),
+            };
             let r = score::score_document(
-                &text, &opts, &op.stats(), &bg, oc, &tagger, 0, cli.chunk, None,
-                cli.seed, None,
+                &text,
+                &opts,
+                &other_stats,
+                &bg,
+                oc,
+                &tagger,
+                0,
+                cli.chunk,
+                None,
+                cli.seed,
+                None,
             );
-            rivals.push((other.clone(), r.score));
+            rivals.push((other.clone(), r.style_score));
         }
 
         let code = report::analyze(path, &p, &bg, cal.as_ref(), &scored, &rivals, cli.json)?;
@@ -699,4 +846,56 @@ fn uninstall(cli: &Cli) -> Result<u8, Error> {
 /// diagnostics; also proves the two crates agree on the schema.
 pub fn schema() -> u64 {
     features::schema_version()
+}
+
+fn choose_register(
+    cli: &Cli,
+    ps: &store::ProfileStore,
+    p: &profile::Profile,
+    text: &str,
+    opts: &normalize::Options,
+    tagger: &tagger::Tagger<'_>,
+) -> Result<(Option<String>, String), Error> {
+    let default = ps
+        .manifest
+        .meta("default_register")?
+        .unwrap_or_else(|| "whole".into());
+    let requested = cli
+        .tag
+        .first()
+        .map(String::as_str)
+        .unwrap_or(if cli.auto_register { "auto" } else { &default });
+    let chosen = match requested {
+        "whole" => None,
+        "auto" => p
+            .nearest_register(&features::extract(
+                &voice_analyzer_core::doc::Doc::from_raw(text, opts, tagger),
+                tagger,
+            ))
+            .map(|r| r.tag.clone()),
+        t => {
+            if p.register(t).is_none() {
+                return Err(Error::Unsupported(format!(
+                    "register '{t}' is missing or too small; choose a ready register or 'whole'"
+                )));
+            }
+            Some(t.to_string())
+        }
+    };
+    let selection = format!(
+        "{}: {}",
+        if !cli.tag.is_empty() {
+            "explicit"
+        } else if cli.auto_register {
+            "explicit auto"
+        } else {
+            "profile default"
+        },
+        if requested == "auto" {
+            "nearest centroid using standardized scalar features"
+        } else {
+            requested
+        }
+    );
+    Ok((chosen, selection))
 }

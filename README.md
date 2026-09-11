@@ -183,9 +183,12 @@ the loop itself.
 
 ## How scoring works
 
-The number is a **calibrated posterior probability**, not a similarity percentage. 80 means
-roughly an 80% chance the text came from that voice, given how much the author's own
-documents vary and how other writers score against the same profile.
+`style_score` is an uncapped 0–100 model score fitted against the training corpus and
+reference documents. It is not a validated probability of authorship. `score` retains
+the copying cap for draft acceptance; `copy_penalty` reports the point reduction.
+Author comparisons and reseeded verification use `style_score` consistently.
+`passage_mean_ci95` describes the bootstrap mean of overlapping passage scores;
+it is not a confidence interval for the whole-document score. The old `ci95` field is null.
 
 Three independent scorers, fused:
 
@@ -204,7 +207,8 @@ this is the primary defense against gaming the metric.
 
 Those three go through a logistic fit trained on two populations: the author's own
 documents scored leave-one-out, and background documents scored against the full profile.
-That fit is what turns a distance into a probability.
+That fit maps distances to model scores. Its reliability depends on corpus composition;
+leave-one-chapter-out calibration is not independent-book validation.
 
 ### Why there is a floor
 
@@ -219,7 +223,8 @@ on your behalf — so the real risk is self-deception, not attack.
 
 - **Randomized feature subsets** — no fixed target (the primary defense).
 - **`--verify`** — rescores with a fresh seed and a different impostor draw. A match that
-  survives resampling is real; one that collapses was fitted to one sampling of the metric.
+  survives resampling is stable under that perturbation; this does not establish authorship.
+  Verification reports uncapped scores and whether both draws met the style threshold.
 - **Verbatim-overlap cap** — copying the author's sentences moves every metric at once, so
   high overlap caps the score. The threshold is derived from how much the author repeats
   *themselves* across their own documents, not a constant.
@@ -238,7 +243,7 @@ on your behalf — so the real risk is self-deception, not attack.
 2. Draft, then: voice_analyzer -p NAME -a draft.md --json
 3. exit 2 → fix the worst passage, then next_actions one or two at a time; repeat
 4. exit 0 → voice_analyzer -p NAME -a draft.md --verify    ← required
-5. verdict "holds" → done. "overfit" → the score is not trustworthy; revise the writing
+5. Check verdict, threshold_holds, and copying diagnostics; reseed stability alone is not acceptance
 ```
 
 Exit codes: `0` pass · `1` usage/IO · `2` below threshold · `3` profile too small ·
@@ -410,3 +415,44 @@ If you redistribute assets you have generated, you inherit the treebank terms, G
 NonCommercial clause included. See `NOTICE`.
 
 *This is a reading of the licenses, not legal advice.*
+
+## Book corpora, batch updates, and evaluation
+
+Use `--batch training.json` for per-chapter titles, tags, dates, normalization options,
+and stable book groups. A batch validates every source, stages changes, saves the matrix
+once, rebuilds and calibrates once, then replaces the live profile. Unchanged batches
+skip parsing, rebuilding, and calibration. Parsed documents are cached by content,
+feature schema, tagger version, and normalization options; caches are disposable and
+excluded from exports. Nested-phrase deduplication uses an indexed lookup, avoiding
+the former quadratic comparison scan. Failed validation leaves the live profile unchanged. An interrupted
+commit leaves a journal and retained data for recovery; see the [batch reference](skill/reference.md#batch-corpus-updates).
+
+```bash
+voice_analyzer -p lewiscarroll --batch training.json
+voice_analyzer -p lewiscarroll --default-register fiction
+voice_analyzer -p lewiscarroll -a draft.txt --against janeausten,charlottebronte --json
+voice_analyzer -p lewiscarroll --evaluate-groups --tag fiction --against janeausten,charlottebronte,emilybronte,annebronte
+```
+
+Register selection is explicit `--tag`, then `--auto-register`, then the stored default
+(`whole` unless configured). Rivals use the same selected register; missing or uncalibrated
+registers yield no numeric comparison. Auto selection is opt-in and reports its method.
+`--compare` follows the same selection rules.
+
+`--evaluate-groups` holds out each complete book group and reports a fixed cosine-distance
+nearest-author baseline, book-weighted accuracy, and a confusion table. It does not validate
+0–100 scores. Keep related editions/adaptations in one group. Exact test duplicates are
+excluded from rivals. Targets with insufficient remaining training are explicitly skipped;
+Emily Brontë's single novel cannot supply independent-book validation.
+
+Calibration fingerprints cover profile statistics, corpus membership and normalization,
+feature vectors, and reference statistics/vectors. A mismatch or legacy calibration blocks
+scoring with a rebuild instruction. `--forget` rebuilds and recalibrates, and deletes the
+forgotten text's parsed cache. Export/import preserves fingerprints, groups, and defaults.
+
+The shipped modern treebank background is provisional for literary voices. Its distinct
+author count is unknown; documents must not be counted as authors. Directory background
+imports also report author diversity as unknown. A suitable literary reference needs
+independent authors and books excluded from the target/test corpora. Proper-name phrases
+are marked as content and excluded from signature advice using a POS-tagger heuristic;
+this is not a complete separation of subject matter from style.

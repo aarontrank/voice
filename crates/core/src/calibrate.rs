@@ -448,10 +448,9 @@ fn eer(genuine: &[f64], impostor: &[f64]) -> f64 {
     let mut best = 1.0f64;
     for step in 0..=100 {
         let t = step as f64 / 100.0;
-        let far = impostor.iter().filter(|s| **s >= t).count() as f64
-            / impostor.len().max(1) as f64;
-        let frr = genuine.iter().filter(|s| **s < t).count() as f64
-            / genuine.len().max(1) as f64;
+        let far =
+            impostor.iter().filter(|s| **s >= t).count() as f64 / impostor.len().max(1) as f64;
+        let frr = genuine.iter().filter(|s| **s < t).count() as f64 / genuine.len().max(1) as f64;
         let gap = (far - frr).abs();
         if gap < best {
             best = gap;
@@ -463,10 +462,9 @@ fn eer(genuine: &[f64], impostor: &[f64]) -> f64 {
     let mut closest = (1.0f64, 1.0f64);
     for step in 0..=100 {
         let t = step as f64 / 100.0;
-        let far = impostor.iter().filter(|s| **s >= t).count() as f64
-            / impostor.len().max(1) as f64;
-        let frr = genuine.iter().filter(|s| **s < t).count() as f64
-            / genuine.len().max(1) as f64;
+        let far =
+            impostor.iter().filter(|s| **s >= t).count() as f64 / impostor.len().max(1) as f64;
+        let frr = genuine.iter().filter(|s| **s < t).count() as f64 / genuine.len().max(1) as f64;
         if (far - frr).abs() <= best + 1e-12 {
             closest = (far, frr);
         }
@@ -571,8 +569,7 @@ pub fn calibrate(input: &CalibrationInput<'_>) -> Calibration {
         })
         .collect();
 
-    let (genuine_raw, genuine_fams): (Vec<Raw>, Vec<Vec<f64>>) =
-        genuine_pairs.into_iter().unzip();
+    let (genuine_raw, genuine_fams): (Vec<Raw>, Vec<Vec<f64>>) = genuine_pairs.into_iter().unzip();
     let (impostor_raw, impostor_fams): (Vec<Raw>, Vec<Vec<f64>>) =
         impostor_pairs.into_iter().unzip();
 
@@ -649,12 +646,12 @@ pub fn calibrate(input: &CalibrationInput<'_>) -> Calibration {
         let mut sorted = g.clone();
         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         // D10: the score the author's own weaker documents reach.
-        cal.recommended_threshold =
-            (percentile(&sorted, 0.25) * 100.0).round().clamp(0.0, 100.0) as u8;
+        cal.recommended_threshold = (percentile(&sorted, 0.25) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8;
         let m = g.iter().sum::<f64>() / g.len().max(1) as f64;
-        cal.genuine_sd = (g.iter().map(|x| (x - m) * (x - m)).sum::<f64>()
-            / (g.len().max(2) - 1) as f64)
-            .sqrt();
+        cal.genuine_sd =
+            (g.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (g.len().max(2) - 1) as f64).sqrt();
         cal.genuine_scores = g;
 
         let mut devs: Vec<f64> = genuine_raw.iter().map(|r| r.deviation).collect();
@@ -683,6 +680,8 @@ pub fn calibrate(input: &CalibrationInput<'_>) -> Calibration {
 /// The whole-profile calibration plus one per register (§7.3).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CalibrationSet {
+    #[serde(default)]
+    pub input_fingerprint: String,
     pub main: Calibration,
     #[serde(default)]
     pub registers: std::collections::BTreeMap<String, Calibration>,
@@ -711,6 +710,59 @@ pub fn save(store: &ProfileStore, set: &CalibrationSet) -> Result<()> {
     crate::error::io(std::fs::write(&p, serde_json::to_string_pretty(set)?), &p)
 }
 
+/// Includes corpus metadata, vector contents, profile statistics, and reference data.
+pub fn fingerprint(store: &ProfileStore, bg: &Background) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"voice-model-inputs-v2");
+    let mut profile: serde_json::Value = serde_json::from_slice(&crate::error::io(
+        std::fs::read(store.profile_path()),
+        &store.profile_path(),
+    )?)?;
+    // Importing under a new profile name doesn't change the statistical model.
+    if let Some(p) = profile.as_object_mut() {
+        p.remove("name");
+    }
+    h.update(serde_json::to_vec(&profile)?);
+    h.update(crate::error::io(
+        std::fs::read(store.vectors_path()),
+        &store.vectors_path(),
+    )?);
+    for d in store.manifest.list(&crate::store::manifest::Filter {
+        include_short: true,
+        ..Default::default()
+    })? {
+        h.update(serde_json::to_vec(&(
+            d.sha,
+            d.tags,
+            d.date,
+            d.words,
+            d.row,
+            d.strip_quotes,
+            d.keep_code,
+        ))?);
+    }
+    h.update(serde_json::to_vec(&bg.stats)?);
+    for i in 0..bg.impostors.rows() {
+        for x in bg.impostors.row(i).unwrap() {
+            h.update(x.to_le_bytes());
+        }
+    }
+    Ok(format!("{:x}", h.finalize()))
+}
+pub fn load_fresh(store: &ProfileStore, bg: &Background) -> Result<Option<CalibrationSet>> {
+    let set = load(store)?;
+    if let Some(s) = &set {
+        if s.input_fingerprint != fingerprint(store, bg)? {
+            return Err(crate::error::Error::Unsupported(
+                "calibration is stale or predates input fingerprints; run --rebuild before scoring"
+                    .into(),
+            ));
+        }
+    }
+    Ok(set)
+}
+
 pub fn load(store: &ProfileStore) -> Result<Option<CalibrationSet>> {
     let p = path(store);
     if !p.exists() {
@@ -729,6 +781,7 @@ pub fn load(store: &ProfileStore) -> Result<Option<CalibrationSet>> {
             match serde_json::from_str::<Calibration>(&s) {
                 Ok(main) => Ok(Some(CalibrationSet {
                     main,
+                    input_fingerprint: String::new(),
                     registers: Default::default(),
                 })),
                 Err(_) => Err(e.into()),
@@ -839,7 +892,11 @@ pub fn recalibrate(
         registers.insert(tag, c);
     }
 
-    let set = CalibrationSet { main, registers };
+    let set = CalibrationSet {
+        main,
+        registers,
+        input_fingerprint: fingerprint(store, background)?,
+    };
     save(store, &set)?;
     Ok(set)
 }

@@ -98,7 +98,9 @@ impl Background {
 
     #[cfg(feature = "embedded-background")]
     pub fn bootstrap() -> Result<Background> {
-        let stats: BackgroundStats = serde_json::from_str(BOOTSTRAP_STATS)?;
+        let mut stats: BackgroundStats = serde_json::from_str(BOOTSTRAP_STATS)?;
+        // The treebanks label documents, not verified author identities.
+        stats.authors = 0;
         let current = features::schema_version();
         if stats.schema_version != current {
             return Err(Error::SchemaMismatch {
@@ -107,7 +109,8 @@ impl Background {
             });
         }
         let impostors = Vectors::from_bytes(BOOTSTRAP_IMPOSTORS, current, features::N_FEATURES)?;
-        let phrases = crate::phrases::PhraseTable::from_bytes(BOOTSTRAP_PHRASES).unwrap_or_default();
+        let phrases =
+            crate::phrases::PhraseTable::from_bytes(BOOTSTRAP_PHRASES).unwrap_or_default();
         Ok(Background {
             stats,
             impostors,
@@ -138,23 +141,23 @@ impl Background {
         if self.is_bootstrap {
             notes.push(
                 "using the bootstrap corpus shipped with the tool; scores are provisional \
-                 until you build one from real modern prose (--build-background)"
+                 until you build a suitable independent reference corpus (--build-background). \
+                 Its document count does not establish author diversity; modern web prose is not a validated literary reference"
                     .into(),
             );
         }
         if self.stats.docs < 200 {
-            notes.push(format!(
-                "{} documents, target 200+",
-                self.stats.docs
-            ));
+            notes.push(format!("{} documents, target 200+", self.stats.docs));
         }
         if self.stats.words < 2_000_000 {
-            notes.push(format!(
-                "{} words, target 2,000,000+",
-                self.stats.words
-            ));
+            notes.push(format!("{} words, target 2,000,000+", self.stats.words));
         }
-        if self.stats.authors < 20 {
+        if self.stats.authors == 0 {
+            notes.push(
+                "distinct author count unknown; directory imports do not supply author identities"
+                    .into(),
+            );
+        } else if self.stats.authors < 20 {
             notes.push(format!(
                 "{} distinct authors, target 20+ — this matters more than word count",
                 self.stats.authors
@@ -165,12 +168,7 @@ impl Background {
 }
 
 /// Builds background statistics from a set of already-extracted vectors.
-pub fn build(
-    source: &str,
-    authors: usize,
-    words: u64,
-    vectors: &Vectors,
-) -> BackgroundStats {
+pub fn build(source: &str, authors: usize, words: u64, vectors: &Vectors) -> BackgroundStats {
     let n = vectors.rows();
     let cols = features::N_FEATURES;
     let mut mean = vec![0.0f32; cols];
@@ -180,12 +178,20 @@ pub fn build(
         for c in 0..cols {
             let mut sum = 0.0f64;
             for r in 0..n {
-                sum += vectors.row(r).and_then(|v| v.get(c)).copied().unwrap_or(0.0) as f64;
+                sum += vectors
+                    .row(r)
+                    .and_then(|v| v.get(c))
+                    .copied()
+                    .unwrap_or(0.0) as f64;
             }
             let m = sum / n as f64;
             let mut var = 0.0f64;
             for r in 0..n {
-                let x = vectors.row(r).and_then(|v| v.get(c)).copied().unwrap_or(0.0) as f64;
+                let x = vectors
+                    .row(r)
+                    .and_then(|v| v.get(c))
+                    .copied()
+                    .unwrap_or(0.0) as f64;
                 var += (x - m) * (x - m);
             }
             let v = if n > 1 { var / (n - 1) as f64 } else { 0.0 };
@@ -216,7 +222,10 @@ pub fn save(
     let dir = root.join("background");
     io(std::fs::create_dir_all(&dir), &dir)?;
     let sp = stats_path(root);
-    io(std::fs::write(&sp, serde_json::to_string_pretty(stats)?), &sp)?;
+    io(
+        std::fs::write(&sp, serde_json::to_string_pretty(stats)?),
+        &sp,
+    )?;
     impostors.save(&impostors_path(root))?;
     let pp = phrases_path(root);
     io(std::fs::write(&pp, phrases.to_bytes()), &pp)

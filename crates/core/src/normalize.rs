@@ -16,7 +16,7 @@ use unicode_normalization::UnicodeNormalization;
 
 /// Structural facts observed while cleaning, kept as features even though the
 /// underlying text is gone.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Signals {
     pub code_blocks: u32,
     pub inline_code: u32,
@@ -51,7 +51,10 @@ macro_rules! re {
     };
 }
 
-re!(front_matter, r"(?s)\A(?:---|\+\+\+)\r?\n.*?\r?\n(?:---|\+\+\+)\r?\n");
+re!(
+    front_matter,
+    r"(?s)\A(?:---|\+\+\+)\r?\n.*?\r?\n(?:---|\+\+\+)\r?\n"
+);
 re!(fenced_code, r"(?sm)^[ \t]*(?:```|~~~).*?(?:```|~~~)[ \t]*$");
 re!(inline_code, r"`[^`\n]+`");
 re!(html_comment, r"(?s)<!--.*?-->");
@@ -101,7 +104,9 @@ pub fn normalize(raw: &str, opts: &Options) -> Normalized {
 
     // Glyph habits are counted on the untouched input: canonicalization below
     // would erase exactly the distinction being measured.
-    sig.curly_quotes = raw.matches(['\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}']).count() as u32;
+    sig.curly_quotes = raw
+        .matches(['\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}'])
+        .count() as u32;
     sig.straight_quotes = raw.matches(['"', '\'']).count() as u32;
     sig.em_dashes = raw.matches('\u{2014}').count() as u32;
     sig.double_hyphens = raw.matches("--").count() as u32;

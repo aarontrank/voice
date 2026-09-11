@@ -47,8 +47,27 @@ voice_analyzer -p NAME --stats
 - **Watch the adequacy line.** Below 10 documents / 15,000 words no score is possible
   at all — the tool will say so and emit diagnostics only. Below 20 documents /
   50,000 words scores carry `confidence: low`.
-- **Ask before ingesting someone else's writing.** A corpus is a person's body of
-  work; confirm the user has the right to build a profile from it.
+- **Honor corpus authorization.** An explicit request to train on identified public-domain
+  works authorizes their ingestion; do not ask for the same authorization again.
+
+
+For book corpora or metadata updates, prefer `--batch training.json`; it rebuilds once
+and unchanged batches are computational no-ops. Each chapter stays a document; assign
+all chapters/related editions of a work the same `group`. Preserve fictional dialogue
+with per-document `strip_quotes: false`. Read [reference.md](reference.md#batch-corpus-updates)
+for the manifest schema and interrupted-batch recovery.
+
+Set `--default-register fiction` for literary profiles. Analysis uses explicit `--tag`,
+then explicit `--auto-register`, then the profile default (`whole` if unset). Automatic
+nearest-register selection is opt-in. `--against` compares uncapped scores under the same
+register, and reports no score for missing/uncalibrated rival registers.
+
+Use `--evaluate-groups --tag fiction --against AUTHOR1,AUTHOR2` to check independent
+books and similar authors. It evaluates a fixed distance baseline, not calibrated
+probabilities. A single-book author is skipped as a test target. Treat bootstrap-based
+literary scores as provisional; a high training score or stable reseed is not validation.
+Phrases marked `content_marker` are name/content clues, not style instructions.
+Stale calibration errors require `--rebuild`; never bypass them by deleting the fingerprint.
 
 ## Matching a voice
 
@@ -81,8 +100,10 @@ Act on these fields, in this order:
    instruction, plus `yours`, `author_mean`, `author_range` and `z` (deviation in the
    author's own standard deviations). Work these in order of `|z|`.
 4. **`loop_advice`** — says whether to keep going or stop.
-5. **`score`**, **`ci95`**, **`confidence`** — report these to the user, but do not
-   optimize against the score directly. Optimize the deviations; the score follows.
+5. **`style_score`**, **`score`**, **`copy_penalty`**, **`confidence`** — distinguish
+   uncapped style from copying penalties. `passage_mean_ci95` is an interval for the
+   mean of overlapping passage scores, not uncertainty about the whole document.
+   The legacy `ci95` is null. Optimize concrete deviations rather than a number.
 
 ### Rules
 
@@ -92,9 +113,9 @@ Act on these fields, in this order:
 - **Change one or two dimensions per pass.** Change five and they trade off
   invisibly — the score moves and you cannot tell which edit did it.
 - **Always run `--verify` before calling a draft done**, and report the verdict.
-  It rescores with a different random draw. `holds` means the match is real;
+  It rescores uncapped style with a different random draw. `holds` means sampling stability;
   `overfit` means the draft was fitted to one sampling of the metric and the score is
-  not trustworthy. A threshold pass that does not survive reseeding is not a pass.
+  not trustworthy. Check `threshold_holds` and copying diagnostics separately; stability is not proof of authorship.
 - **Never insert signature phrases mechanically.** Repeating an author's stock
   phrases to move a number produces pastiche, and the overshoot penalty catches it —
   being far *above* the author's rate is penalized exactly like being far below.

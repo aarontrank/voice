@@ -6,8 +6,8 @@ use crate::error::{io, Error, Result};
 use crate::features;
 use crate::normalize::{self, Options};
 use crate::store::manifest::DocRecord;
-use crate::store::{sha256_hex, ProfileStore};
 use crate::store::vectors::Vectors;
+use crate::store::{sha256_hex, ProfileStore};
 use crate::tagger::Tagger;
 use std::path::{Path, PathBuf};
 
@@ -15,8 +15,6 @@ use std::path::{Path, PathBuf};
 /// mean (§5 step 1). Short notes are real writing, but their per-document rates
 /// are so noisy that averaging them in adds variance without adding evidence.
 pub const MIN_WORDS: u64 = 150;
-
-
 
 pub struct IngestOptions {
     pub tags: Vec<String>,
@@ -116,7 +114,7 @@ fn collect_dir(dir: &Path, opts: &IngestOptions, out: &mut Vec<PathBuf>) -> Resu
 }
 
 /// Ingests one file. Returns None when the document is already archived.
-fn ingest_one(
+pub(crate) fn ingest_one(
     store: &ProfileStore,
     vectors: &mut Vectors,
     tagger: &Tagger<'_>,
@@ -207,6 +205,9 @@ fn ingest_one(
         keep_code: opts.normalize.keep_code,
     })?;
 
+    if let Some(record) = store.manifest.get(&sha)? {
+        crate::parsed_cache::save(store, &record, &doc)?;
+    }
     if too_short {
         report.too_short.push((path.to_path_buf(), words));
     } else {
@@ -240,7 +241,7 @@ pub fn ingest(
         ingest_one(store, &mut vectors, tagger, path, opts, &mut report)?;
     }
 
-    if !opts.dry_run {
+    if !opts.dry_run && (!report.added.is_empty() || !report.too_short.is_empty()) {
         vectors.save(&store.vectors_path())?;
     }
     Ok(report)
@@ -285,6 +286,7 @@ pub fn rebuild_vectors(store: &ProfileStore, tagger: &Tagger<'_>) -> Result<usiz
         let mut rec = d.clone();
         rec.row = row;
         store.manifest.insert(&rec)?;
+        crate::parsed_cache::save(store, &rec, &doc)?;
         n += 1;
     }
     vectors.save(&store.vectors_path())?;

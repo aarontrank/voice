@@ -233,6 +233,19 @@ impl ProfileStore {
     pub fn forget(&self, sha: &str, ext: &str) -> Result<()> {
         let _ = std::fs::remove_file(self.raw_path(sha, ext));
         let _ = std::fs::remove_file(self.norm_path(sha));
+        let cache = self.dir.join("cache");
+        if cache.exists() {
+            for entry in io(std::fs::read_dir(&cache), &cache)? {
+                let entry = io(entry, &cache)?;
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(&format!("{sha}-"))
+                {
+                    io(std::fs::remove_file(entry.path()), &entry.path())?;
+                }
+            }
+        }
         self.manifest.remove(sha)
     }
 }

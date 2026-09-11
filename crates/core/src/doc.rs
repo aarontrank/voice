@@ -4,6 +4,7 @@ use crate::normalize::{self, Normalized, Signals};
 use crate::segment;
 use crate::tagger::{TagId, Tagger};
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Sentence {
     pub tokens: Vec<String>,
     pub tags: Vec<TagId>,
@@ -11,6 +12,7 @@ pub struct Sentence {
     pub words: usize,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Doc {
     pub signals: Signals,
     pub sentences: Vec<Sentence>,
@@ -68,9 +70,12 @@ impl Doc {
     }
 
     pub fn tagged(&self) -> impl Iterator<Item = (&str, TagId)> + '_ {
-        self.sentences
-            .iter()
-            .flat_map(|s| s.tokens.iter().map(String::as_str).zip(s.tags.iter().copied()))
+        self.sentences.iter().flat_map(|s| {
+            s.tokens
+                .iter()
+                .map(String::as_str)
+                .zip(s.tags.iter().copied())
+        })
     }
 
     pub fn sentence_lengths(&self) -> Vec<f64> {

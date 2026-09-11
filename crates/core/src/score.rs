@@ -396,6 +396,12 @@ pub struct ChunkScore {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Scored {
+    /// Unpenalized stylistic match, used for author comparisons and verification.
+    pub style_score: Option<u8>,
+    pub copy_penalty: Option<u8>,
+    /// Bootstrap interval of mean passage scores, not of the document score.
+    pub passage_mean_ci95: Option<[u8; 2]>,
+    pub register_selection: Option<String>,
     pub score: Option<u8>,
     pub ci95: Option<[u8; 2]>,
     pub confidence: &'static str,
@@ -429,6 +435,8 @@ pub struct Scored {
 /// was fitted to one particular sampling of the metric.
 #[derive(Debug, Clone, Serialize)]
 pub struct Verify {
+    pub measure: &'static str,
+    pub threshold_holds: bool,
     pub seed: u64,
     pub score: u8,
     pub gap: i32,
@@ -581,7 +589,8 @@ pub fn score_document(
         }
     }
 
-    let mut score = cal.filter(|c| c.usable).map(|c| c.score(&raw));
+    let style_score = cal.filter(|c| c.usable).map(|c| c.score(&raw));
+    let mut score = style_score;
 
     // §10.3: reproducing the author's sentences moves every metric at once, so a
     // high verbatim overlap caps the score rather than merely deducting from it.
@@ -597,10 +606,9 @@ pub fn score_document(
     let confidence = cal
         .map(|c| confidence_label(doc.word_count, c, chunks.len()))
         .unwrap_or("low");
-    let ci95 = bootstrap_ci(&chunk_scores, seed ^ 0xC1C1);
-    let thr = threshold.or_else(|| {
-        cal.filter(|c| c.usable).map(|c| c.recommended_threshold)
-    });
+    let passage_mean_ci95 = bootstrap_ci(&chunk_scores, seed ^ 0xC1C1);
+    let ci95 = None; // legacy field: never label a passage interval as document uncertainty
+    let thr = threshold.or_else(|| cal.filter(|c| c.usable).map(|c| c.recommended_threshold));
     let passed = match (score, thr) {
         (Some(s), Some(t)) => Some(s >= t),
         _ => None,
@@ -620,6 +628,10 @@ pub fn score_document(
     Scored {
         score,
         ci95,
+        style_score,
+        copy_penalty: style_score.zip(score).map(|(a, b)| a.saturating_sub(b)),
+        passage_mean_ci95,
+        register_selection: None,
         confidence,
         threshold: thr,
         passed,
@@ -673,14 +685,34 @@ pub fn score_and_verify(
     guards: Option<&Guards<'_>>,
 ) -> Scored {
     let mut first = score_document(
-        text, opts, stats, bg, cal, tagger, top_n, chunk_words, threshold, seed, guards,
+        text,
+        opts,
+        stats,
+        bg,
+        cal,
+        tagger,
+        top_n,
+        chunk_words,
+        threshold,
+        seed,
+        guards,
     );
     let alt_seed = seed ^ 0x5EED_5EED_5EED_5EED;
     let second = score_document(
-        text, opts, stats, bg, cal, tagger, 0, chunk_words, threshold, alt_seed, guards,
+        text,
+        opts,
+        stats,
+        bg,
+        cal,
+        tagger,
+        0,
+        chunk_words,
+        threshold,
+        alt_seed,
+        guards,
     );
 
-    if let (Some(a), Some(b)) = (first.score, second.score) {
+    if let (Some(a), Some(b)) = (first.style_score, second.style_score) {
         // Tolerance scales with how much this profile's own documents move
         // between draws, with a floor for the sampling noise in Scorer C itself.
         let spread = cal.map(|c| c.genuine_sd * 100.0).unwrap_or(0.0);
@@ -694,6 +726,8 @@ pub fn score_and_verify(
             "overfit"
         };
         first.verify = Some(Verify {
+            measure: "uncapped_style_score",
+            threshold_holds: first.threshold.is_some_and(|t| a >= t && b >= t),
             seed: alt_seed,
             score: b,
             gap,
@@ -759,13 +793,15 @@ fn advice_for_loop(
     }
 }
 
-
 /// §8.7: how decisively this profile fits compared with the next best.
 ///
 /// A candidate scoring 88 here and 86 elsewhere has not matched anyone — it has
 /// written prose unremarkable enough to fit several people at once. Reporting
 /// only the first number would present that as a strong match.
-pub fn discrimination(own: Option<u8>, rivals: &[(String, Option<u8>)]) -> Option<(i32, &'static str)> {
+pub fn discrimination(
+    own: Option<u8>,
+    rivals: &[(String, Option<u8>)],
+) -> Option<(i32, &'static str)> {
     let own = own? as i32;
     let best_other = rivals.iter().filter_map(|(_, s)| *s).max()? as i32;
     let margin = own - best_other;
@@ -786,19 +822,34 @@ mod discrimination_tests {
     use super::*;
 
     fn r(pairs: &[(&str, u8)]) -> Vec<(String, Option<u8>)> {
-        pairs.iter().map(|(n, s)| (n.to_string(), Some(*s))).collect()
+        pairs
+            .iter()
+            .map(|(n, s)| (n.to_string(), Some(*s)))
+            .collect()
     }
 
     #[test]
     fn a_close_second_is_weak_discrimination() {
-        assert_eq!(discrimination(Some(88), &r(&[("ben", 86)])), Some((2, "weak")));
-        assert_eq!(discrimination(Some(60), &r(&[("ben", 61)])), Some((-1, "weak")));
+        assert_eq!(
+            discrimination(Some(88), &r(&[("ben", 86)])),
+            Some((2, "weak"))
+        );
+        assert_eq!(
+            discrimination(Some(60), &r(&[("ben", 61)])),
+            Some((-1, "weak"))
+        );
     }
 
     #[test]
     fn a_clear_gap_is_clear() {
-        assert_eq!(discrimination(Some(92), &r(&[("ben", 3)])), Some((89, "clear")));
-        assert_eq!(discrimination(Some(70), &r(&[("ben", 55)])), Some((15, "moderate")));
+        assert_eq!(
+            discrimination(Some(92), &r(&[("ben", 3)])),
+            Some((89, "clear"))
+        );
+        assert_eq!(
+            discrimination(Some(70), &r(&[("ben", 55)])),
+            Some((15, "moderate"))
+        );
     }
 
     #[test]
