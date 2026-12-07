@@ -14,12 +14,30 @@
 use crate::background::Background;
 use crate::doc::Doc;
 use crate::error::Result;
+use crate::features::wordlists::{FUNCTION_WORDS, PTB_TAGS};
 use crate::phrases::{log_likelihood, ngrams_of_doc};
 use crate::store::manifest::Filter;
 use crate::store::ProfileStore;
 use crate::tagger::Tagger;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+mod overused;
+
+/// Raise this when a stored field changes meaning or a form is added to an
+/// `overused` entry: `profile::load` drops an
+/// idiolect from any other version until the profile is rebuilt.
+pub const VERSION: u32 = 1;
+
+/// Below this many expected uses, absence is chance rather than avoidance.
+const MIN_EXPECTED: f64 = 3.0;
+
+/// The least text in which "never" says something about a rare word.
+const MIN_WORDS_FOR_NEVER: u64 = 10_000;
+
+/// Kept apart so that a corpus about one subject does not crowd out its turns of phrase.
+const MAX_SIGNATURES: usize = 60;
+const MAX_CONTENT_MARKERS: usize = 20;
 
 /// A phrase must appear in at least this many documents to count as a habit
 /// rather than a quirk of one piece.
@@ -30,24 +48,35 @@ pub struct Phrase {
     pub text: String,
     pub count: u32,
     pub docs: u32,
+    /// Uses per 10,000 words.
     pub per_10k: f64,
     pub keyness: f64,
+    /// What the author writes about rather than how, so never advice.
     #[serde(default)]
     pub content_marker: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Idiolect {
+    #[serde(default)]
+    pub version: u32,
+    /// Words in the corpus this was built from.
+    #[serde(default)]
+    pub words: u64,
     pub total_ngrams: u64,
     /// Phrases the author uses far more than writing in general.
     pub signatures: Vec<Phrase>,
-    /// Common phrases the author never uses at all.
+    /// Common phrases the author never uses at all, the most common first. A
+    /// phrase is left out when a word in it is listed already.
     pub anti: Vec<String>,
+    /// Entries of the built-in list (`overused`) the author never uses in any form.
+    #[serde(default)]
+    pub never_overused: Vec<String>,
 }
 
 impl Idiolect {
     pub fn is_empty(&self) -> bool {
-        self.signatures.is_empty() && self.anti.is_empty()
+        self.signatures.is_empty() && self.anti.is_empty() && self.never_overused.is_empty()
     }
 }
 
@@ -82,13 +111,62 @@ pub fn readable(phrase: &str) -> String {
 #[derive(Default)]
 struct Counts {
     total: u64,
+    words: u64,
     counts: HashMap<String, u32>,
     docs: HashMap<String, u32>,
-    proper: std::collections::HashSet<String>,
+    tags: Tags,
+}
+
+/// How often each word was tagged as a name, a noun, and any kind of subject matter.
+#[derive(Default)]
+struct TagUse {
+    all: u32,
+    proper: u32,
+    noun: u32,
+    content: u32,
+}
+
+#[derive(Default)]
+struct Tags(HashMap<String, TagUse>);
+
+impl Tags {
+    fn add(&mut self, doc: &Doc) {
+        for (token, id) in doc.tagged() {
+            let tag = PTB_TAGS.get(id as usize).copied().unwrap_or("");
+            let noun = tag.starts_with("NN");
+            let t = self.0.entry(token.to_lowercase()).or_default();
+            t.all += 1;
+            t.proper += tag.starts_with("NNP") as u32;
+            t.noun += noun as u32;
+            t.content += (noun || tag.starts_with("JJ") || tag == "CD") as u32;
+        }
+    }
+
+    /// Decided by a word's usual tag: one mistagged "So" must not make a name of
+    /// every phrase with "so" in it.
+    fn usually(&self, word: &str, kind: fn(&TagUse) -> u32) -> bool {
+        self.0.get(word).is_some_and(|t| kind(t) * 2 > t.all)
+    }
+
+    fn any(&self, phrase: &str, kind: fn(&TagUse) -> u32) -> bool {
+        phrase.split(' ').any(|w| self.usually(w, kind))
+    }
+
+    /// Names a person or place, or is nothing but nouns, adjectives and numbers.
+    /// "The whale" is as much a subject as "whale"; "the same" and "many more"
+    /// are not subjects.
+    fn is_content(&self, phrase: &str) -> bool {
+        self.any(phrase, |t| t.proper)
+            || phrase.strip_prefix("the ").unwrap_or(phrase).split(' ').all(|w| {
+                self.usually(w, |t| t.content) && FUNCTION_WORDS.binary_search(&w).is_err()
+            })
+    }
 }
 
 impl Counts {
     fn add_doc(&mut self, doc: &Doc) {
+        self.words += doc.word_count;
+        self.tags.add(doc);
         for (k, v) in ngrams_of_doc(doc) {
             *self.counts.entry(k.clone()).or_insert(0) += v;
             *self.docs.entry(k).or_insert(0) += 1;
@@ -137,15 +215,7 @@ pub fn build_filtered(
     let docs = store.manifest.list(filter)?;
     let mut c = Counts::default();
     for d in &docs {
-        let doc = crate::parsed_cache::load(store, d, tagger)?;
-        for s in &doc.sentences {
-            for (token, tag) in s.tokens.iter().zip(&s.tags) {
-                if tagger.tag_name(*tag).starts_with("NNP") {
-                    c.proper.insert(token.to_lowercase());
-                }
-            }
-        }
-        c.add_doc(&doc);
+        c.add_doc(&crate::parsed_cache::load(store, d, tagger)?);
     }
     Ok(from_counts(&c, bg))
 }
@@ -168,7 +238,7 @@ fn from_counts(c: &Counts, bg: &Background) -> Idiolect {
         // (§6.2), measured properly against a background distribution. Listing
         // them here would crowd out the phrases a writer could actually adopt.
         if !text.contains(' ')
-            && crate::features::wordlists::FUNCTION_WORDS
+            && FUNCTION_WORDS
                 .binary_search(&text.as_str())
                 .is_ok()
         {
@@ -183,9 +253,9 @@ fn from_counts(c: &Counts, bg: &Background) -> Idiolect {
             text: text.clone(),
             count: *count,
             docs,
-            per_10k: *count as f64 * 10_000.0 / mine_total,
+            per_10k: *count as f64 * 10_000.0 / c.words as f64,
             keyness: g,
-            content_marker: text.split_whitespace().any(|t| c.proper.contains(t)),
+            content_marker: c.tags.is_content(text),
         });
     }
     signatures.sort_by(|a, b| {
@@ -222,34 +292,40 @@ fn from_counts(c: &Counts, bg: &Background) -> Idiolect {
             .then(a.text.cmp(&b.text))
     });
     let mut signatures = kept;
-    signatures.truncate(60);
+    let (mut style, mut content) = (0, 0);
+    signatures.retain(|s| {
+        let (n, max) = if s.content_marker {
+            (&mut content, MAX_CONTENT_MARKERS)
+        } else {
+            (&mut style, MAX_SIGNATURES)
+        };
+        *n += 1;
+        *n <= max
+    });
 
-    // Anti-phrases: common in general writing, absent from this author.
-    //
-    // Function words are excluded for the same reason signatures exclude them
-    // (§6.2 measures those properly, against a background distribution) and for
-    // a sharper one: "the author never uses 'be'" is not an observation a writer
-    // can act on, and one such line crowds out a real tell like "delve".
-    let mut anti: Vec<String> = bg
+    let expected = |n: u32| n as f64 * c.words as f64 / bg.stats.words.max(1) as f64;
+    let mut avoided: Vec<&(String, u32)> = bg
         .stats
         .common
         .iter()
-        .filter(|(p, _)| !c.counts.contains_key(p))
-        .filter(|(p, _)| {
-            p.split(' ').all(|w| {
-                crate::features::wordlists::FUNCTION_WORDS
-                    .binary_search(&w)
-                    .is_err()
-            })
-        })
-        .map(|(p, _)| p.clone())
-        .take(40)
+        .filter(|(p, n)| expected(*n) >= MIN_EXPECTED && !c.counts.contains_key(p))
         .collect();
-    anti.sort();
+    avoided.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let words: HashSet<&str> = avoided.iter().map(|(p, _)| p.as_str()).collect();
+    avoided.retain(|(p, _)| !p.contains(' ') || !p.split(' ').any(|w| words.contains(w)));
+
+    let never_overused = overused::ENTRIES
+        .iter()
+        .filter(|e| c.words >= MIN_WORDS_FOR_NEVER && overused::uses(e, &c.counts).next().is_none())
+        .map(|e| overused::name(e).to_string())
+        .collect();
     Idiolect {
+        version: VERSION,
+        words: c.words,
         total_ngrams: c.total,
         signatures,
-        anti,
+        anti: avoided.into_iter().map(|(p, _)| p.clone()).collect(),
+        never_overused,
     }
 }
 
@@ -273,16 +349,16 @@ pub struct PhraseReport {
 }
 
 /// Compares a candidate's phrases against the profile's idiolect.
-pub fn compare(doc: &Doc, idio: &Idiolect, bg: &Background) -> PhraseReport {
+pub fn compare(doc: &Doc, idio: &Idiolect, _bg: &Background) -> PhraseReport {
     let mut out = PhraseReport::default();
     if idio.is_empty() {
         return out;
     }
     let mine = ngrams_of_doc(doc);
-    let total: u64 = mine.values().map(|v| *v as u64).sum();
-    if total == 0 {
+    if mine.is_empty() {
         return out;
     }
+    let per_10k = 10_000.0 / doc.word_count.max(1) as f64;
 
     for s in idio
         .signatures
@@ -291,7 +367,7 @@ pub fn compare(doc: &Doc, idio: &Idiolect, bg: &Background) -> PhraseReport {
         .take(25)
     {
         let used = mine.get(&s.text).copied().unwrap_or(0);
-        if used == 0 && s.per_10k >= 1.0 {
+        if used == 0 && s.per_10k / per_10k >= MIN_EXPECTED {
             out.missing_signatures.push(PhraseFinding {
                 phrase: s.text.clone(),
                 yours: 0,
@@ -302,7 +378,7 @@ pub fn compare(doc: &Doc, idio: &Idiolect, bg: &Background) -> PhraseReport {
                 ),
             });
         } else if used > 0 {
-            let rate = used as f64 * 10_000.0 / total as f64;
+            let rate = used as f64 * per_10k;
             // Symmetric with §10.3: overshooting a signature is as wrong as
             // missing it, and it is what stuffing looks like.
             if rate > s.per_10k * 4.0 && used >= 3 {
@@ -321,37 +397,52 @@ pub fn compare(doc: &Doc, idio: &Idiolect, bg: &Background) -> PhraseReport {
     out.missing_signatures.truncate(8);
     out.overused.truncate(8);
 
-    // Words the author never uses, weighted toward ones that are common
-    // elsewhere: an ordinary word absent from a large corpus is a real tell.
+    let mut tags = Tags::default();
+    tags.add(doc);
     let mut unlike: Vec<PhraseFinding> = Vec::new();
-    for (phrase, count) in &mine {
-        if phrase.split(' ').count() > 2 || *count < 2 {
+    for entry in overused::ENTRIES {
+        if !idio.never_overused.iter().any(|n| n == overused::name(entry)) {
             continue;
         }
-        if idio.total_ngrams == 0 {
-            break;
-        }
-        let bg_count = bg.phrases.count(phrase);
-        if bg_count < 10 {
-            continue;
-        }
-        let author_uses = idio.signatures.iter().any(|s| s.text == *phrase);
-        if author_uses {
-            continue;
-        }
-        if idio.anti.iter().any(|a| a == phrase) {
+        let used: Vec<_> = overused::uses(entry, &mine)
+            .filter(|(form, _)| !tags.any(form, |t| t.proper))
+            .collect();
+        if let Some((form, _)) = used.first() {
             unlike.push(PhraseFinding {
-                phrase: phrase.clone(),
-                yours: *count,
+                phrase: form.clone(),
+                yours: used.iter().map(|(_, n)| n).sum(),
                 author_per_10k: 0.0,
-                note: "common in general writing, but the author never uses it".into(),
+                note: format!("the author has never used this in {} words", thousands(idio.words)),
             });
         }
     }
     unlike.sort_by(|a, b| b.yours.cmp(&a.yours).then(a.phrase.cmp(&b.phrase)));
-    unlike.truncate(8);
+
+    // A common noun the author never wrote is this draft's subject, not its voice.
+    let mut common: Vec<(&String, u32)> = idio
+        .anti
+        .iter()
+        .filter_map(|p| mine.get(p).map(|n| (p, *n)))
+        .filter(|(p, n)| *n >= 2 && !tags.any(p, |t| t.noun))
+        .filter(|(p, _)| !unlike.iter().any(|f| f.phrase == **p))
+        .collect();
+    common.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    unlike.extend(common.into_iter().take(8).map(|(p, n)| PhraseFinding {
+        phrase: p.clone(),
+        yours: n,
+        author_per_10k: 0.0,
+        note: "common in general writing, but the author never uses it".into(),
+    }));
     out.unlike_author = unlike;
     out
+}
+
+fn thousands(n: u64) -> String {
+    if n < 1000 {
+        n.to_string()
+    } else {
+        format!("{},{:03}", thousands(n / 1000), n % 1000)
+    }
 }
 
 #[cfg(test)]

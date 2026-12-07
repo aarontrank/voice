@@ -13,6 +13,7 @@ use crate::doc::Doc;
 use crate::error::{io, Result};
 use crate::tagger::hash::Fnv;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Long enough that a shared run is copying rather than coincidence. Common
@@ -24,9 +25,13 @@ pub const N: usize = 8;
 pub const OVERLAP_LIMIT: f64 = 0.02;
 pub const CAPPED_SCORE: u8 = 60;
 
+/// However much an author repeats themselves, more than this is copying.
+pub const MAX_LIMIT: f64 = 0.20;
+
 const MAGIC: [u8; 8] = *b"VAVRB\0\0\x01";
 
-fn hashes_of(doc: &Doc) -> Vec<u64> {
+/// Every `N`-word run in the document, hashed. Runs do not cross sentences.
+pub fn hashes_of(doc: &Doc) -> Vec<u64> {
     let mut out = Vec::new();
     for s in &doc.sentences {
         let words: Vec<String> = s
@@ -45,14 +50,77 @@ fn hashes_of(doc: &Doc) -> Vec<u64> {
     out
 }
 
+/// A cluster id per document, given each one's runs (`hashes_of`).
+///
+/// Two documents that each share more than half of their distinct runs with the
+/// other are in one cluster, and so on from one to the next. Such a group that
+/// is mostly contained in larger documents joins only the one it shares most
+/// with: a two-line note must not tie together every letter that quotes it.
+pub fn near_duplicates(docs: &[Vec<u64>]) -> Vec<usize> {
+    let mut pairs: Vec<(u64, usize)> = docs
+        .iter()
+        .enumerate()
+        .flat_map(|(i, d)| d.iter().map(move |h| (*h, i)))
+        .collect();
+    pairs.sort_unstable();
+    pairs.dedup();
+
+    let mut distinct = vec![0usize; docs.len()];
+    let mut shared_runs: Vec<Vec<&[(u64, usize)]>> = vec![Vec::new(); docs.len()];
+    for same in pairs.chunk_by(|a, b| a.0 == b.0) {
+        for (_, d) in same {
+            distinct[*d] += 1;
+            if same.len() > 1 {
+                shared_runs[*d].push(same);
+            }
+        }
+    }
+
+    let mut cluster: Vec<usize> = (0..docs.len()).collect();
+    let join = |cluster: &mut [usize], a: usize, b: usize| {
+        let (from, to) = (cluster[a].max(cluster[b]), cluster[a].min(cluster[b]));
+        if from != to {
+            cluster.iter_mut().filter(|c| **c == from).for_each(|c| *c = to);
+        }
+    };
+    // For each document mostly contained in another: (runs shared, itself, the other).
+    let mut contained: Vec<(usize, usize, usize)> = Vec::new();
+    // A count per document, not per pair, so a footer on every email stays cheap.
+    let mut counts = vec![0usize; docs.len()];
+    for (a, runs) in shared_runs.iter().enumerate() {
+        counts.fill(0);
+        for (_, b) in runs.iter().copied().flatten() {
+            counts[*b] += 1;
+        }
+        counts[a] = 0;
+        let mut best = (0, a, a);
+        for (b, n) in counts.iter().copied().enumerate() {
+            if n * 2 > distinct[a].max(distinct[b]) {
+                join(&mut cluster, a, b);
+            } else if n * 2 > distinct[a] && n > best.0 {
+                best = (n, a, b);
+            }
+        }
+        contained.push(best);
+    }
+
+    contained.sort_by_key(|(n, a, _)| (std::cmp::Reverse(*n), *a));
+    let groups = cluster.clone();
+    let mut placed = vec![false; docs.len()];
+    for (n, a, b) in contained {
+        if n > 0 && groups[a] != groups[b] && !std::mem::replace(&mut placed[groups[a]], true) {
+            join(&mut cluster, a, b);
+        }
+    }
+    cluster
+}
+
 #[derive(Default)]
 pub struct Index {
     keys: Vec<u64>,
-    /// How many documents each run appears in. Lets a document's overlap
-    /// against *the rest of the corpus* be computed without building N separate
-    /// indexes: a run is shared if it occurs in at least two documents.
-    doc_counts: Vec<u32>,
     pending: Vec<Vec<u64>>,
+    /// Near-duplicate cluster of each pending document.
+    clusters: Vec<usize>,
 }
 
 impl Index {
@@ -75,40 +143,39 @@ impl Index {
     pub fn finish(&mut self) {
         self.keys.sort_unstable();
         self.keys.dedup();
-        let mut counts = vec![0u32; self.keys.len()];
-        for doc in &self.pending {
-            for h in doc {
-                if let Ok(i) = self.keys.binary_search(h) {
-                    counts[i] += 1;
-                }
-            }
-        }
-        self.doc_counts = counts;
+        self.clusters = near_duplicates(&self.pending);
     }
 
-    /// The share of each indexed document's long runs that also appear in at
-    /// least one other document — the author's own rate of self-repetition.
+    /// How many indexed documents are near-duplicates of another.
+    pub fn near_duplicate_count(&self) -> usize {
+        let mut sizes: HashMap<usize, usize> = HashMap::new();
+        for c in &self.clusters {
+            *sizes.entry(*c).or_default() += 1;
+        }
+        sizes.values().filter(|n| **n > 1).sum()
+    }
+
+    /// The share of each indexed document's long runs that also appear in
+    /// another document that is not its near-duplicate — the author's own rate
+    /// of self-repetition. Drafts of one piece are not a habit.
     ///
     /// This is what the cap has to be measured against. A fixed threshold
     /// assumes every writer reuses their own phrasing equally, and they do not:
     /// someone with stock formulations would be permanently flagged for copying
     /// themselves.
     pub fn self_overlaps(&self) -> Vec<f64> {
-        self.pending
-            .iter()
-            .filter(|d| !d.is_empty())
-            .map(|d| {
-                let shared = d
-                    .iter()
-                    .filter(|h| {
-                        self.keys
-                            .binary_search(h)
-                            .map(|i| self.doc_counts.get(i).copied().unwrap_or(0) >= 2)
-                            .unwrap_or(false)
-                    })
-                    .count();
-                shared as f64 / d.len() as f64
-            })
+        let docs = || self.pending.iter().zip(&self.clusters);
+        // The cluster each run was first seen in, and whether another has it too.
+        let mut seen: HashMap<u64, (usize, bool)> = HashMap::new();
+        for (d, c) in docs() {
+            for h in d {
+                let e = seen.entry(*h).or_insert((*c, false));
+                e.1 |= e.0 != *c;
+            }
+        }
+        docs()
+            .filter(|(d, _)| !d.is_empty())
+            .map(|(d, _)| d.iter().filter(|h| seen[h].1).count() as f64 / d.len() as f64)
             .collect()
     }
 
@@ -141,8 +208,7 @@ impl Index {
         }
         Some(Index {
             keys,
-            doc_counts: Vec::new(),
-            pending: Vec::new(),
+            ..Default::default()
         })
     }
 
@@ -170,7 +236,7 @@ pub struct Overlap {
 }
 
 /// `self_overlap_p95` is how much the author repeats themselves across their own
-/// documents; the cap sits above that, never below the floor.
+/// documents; the cap sits above that, between the floor and `MAX_LIMIT`.
 pub fn check(doc: &Doc, index: &Index, self_overlap_p95: f64) -> Overlap {
     let hs = hashes_of(doc);
     let total = hs.len();
@@ -180,7 +246,7 @@ pub fn check(doc: &Doc, index: &Index, self_overlap_p95: f64) -> Overlap {
     } else {
         matched as f64 / total as f64
     };
-    let limit = OVERLAP_LIMIT.max(self_overlap_p95 * 1.5).min(0.95);
+    let limit = OVERLAP_LIMIT.max(self_overlap_p95 * 1.5).min(MAX_LIMIT);
     Overlap {
         matched,
         total,
