@@ -4,9 +4,15 @@
 //! so that documents of wildly different lengths are directly comparable. A raw
 //! count would make length the dominant signal in every comparison.
 
-use super::wordlists::{BOOSTERS, DISCOURSE_OPENERS, HEDGES, LATINATE_SUFFIXES, TRANSITIONS};
+use super::wordlists::{
+    BE_FORMS, BOOSTERS, DISCOURSE_OPENERS, FIRST_PLURAL, FIRST_SINGULAR, HEDGES,
+    LATINATE_SUFFIXES, NUMBER_WORDS, SECOND_PERSON, SUBORDINATORS, THIRD_PERSON, TIME_NOUNS,
+    TRANSITIONS,
+};
 use super::{N_SCALAR, SCALAR};
-use crate::doc::Doc;
+use crate::doc::{Doc, Sentence};
+use crate::normalize::NUM_SENTINEL;
+use crate::segment::is_placeholder;
 use crate::tagger::Tagger;
 use std::collections::HashMap;
 
@@ -153,6 +159,92 @@ fn yules_k(freq: &HashMap<&str, usize>) -> f64 {
     10_000.0 * (sum - n as f64) / (n as f64 * n as f64)
 }
 
+/// A preference between two habits, pulled toward 0.5 by two imaginary
+/// observations: no evidence reads as no preference, not as the opposite habit.
+fn preference(yes: f64, total: f64) -> f64 {
+    (yes + 1.0) / (total + 2.0)
+}
+
+/// Share of the vocabulary used once, averaged over 100-word stretches. Over a
+/// whole document it falls with length.
+fn hapax_rate(words: &[String]) -> f64 {
+    let rate = |w: &[String]| {
+        let mut freq: HashMap<&str, usize> = HashMap::new();
+        for w in w {
+            *freq.entry(w).or_insert(0) += 1;
+        }
+        freq.values().filter(|c| **c == 1).count() as f64 / freq.len().max(1) as f64
+    };
+    if words.len() < 100 {
+        return rate(words);
+    }
+    mean(&words.chunks_exact(100).map(rate).collect::<Vec<_>>())
+}
+
+/// Words plus the placeholders standing in for code, links and numbers.
+fn sentence_lengths(doc: &Doc) -> Vec<f64> {
+    doc.sentences
+        .iter()
+        .map(|s| (s.words + s.tokens.iter().filter(|t| is_placeholder(t)).count()) as f64)
+        .collect()
+}
+
+/// Counts "a, b and c" and "a, b, and c" series: (with the final comma, all).
+///
+/// A comma before "and" usually joins clauses, so the items have to look alike:
+/// each ends in the same kind of word, and the middle one is short and, unless
+/// it is a single word, has no verb.
+fn series(sent: &Sentence, tagger: &Tagger<'_>) -> (usize, usize) {
+    let tag = |i: usize| sent.tags.get(i).map_or("", |t| tagger.tag_name(*t));
+    let kind = |i: usize| match tag(i) {
+        "NN" | "NNS" | "NNP" | "NNPS" | "JJ" | "JJR" | "JJS" | "CD" => 'n',
+        "VB" | "VBD" | "VBG" | "VBN" | "VBP" | "VBZ" | "MD" => 'v',
+        "RB" | "RBR" | "RBS" => 'r',
+        _ => '-',
+    };
+    let toks = &sent.tokens;
+    let is_stop = |i: usize| !toks[i].chars().any(char::is_alphanumeric);
+    let (mut oxford, mut all) = (0, 0);
+
+    for conj in 2..toks.len() {
+        if !matches!(toks[conj].to_ascii_lowercase().as_str(), "and" | "or") {
+            continue;
+        }
+        let comma = toks[conj - 1] == ",";
+        let b_end = conj - comma as usize;
+        let Some(first) = (b_end.saturating_sub(5)..b_end).rev().find(|i| is_stop(*i)) else {
+            continue;
+        };
+        let b = first + 1..b_end;
+        if toks[first] != "," || first == 0 || b.is_empty() {
+            continue;
+        }
+        let want = kind(first - 1);
+        if want == '-'
+            || kind(b_end - 1) != want
+            || (b.len() > 1 && b.clone().any(|i| kind(i) == 'v'))
+            || tag(conj + 1) == "PRP"
+        {
+            continue;
+        }
+        let third = (conj + 1..toks.len().min(conj + 5))
+            .take_while(|i| !is_stop(*i))
+            .any(|i| kind(i) == want);
+
+        // "In Paris, bread and cheese are cheap": an opening phrase, not an item.
+        let a_start = (0..first).rev().find(|i| is_stop(*i)).map_or(0, |i| i + 1);
+        let opener = a_start == 0
+            && (matches!(tag(0), "IN" | "WRB" | "TO" | "CC" | "RB")
+                || ((0..first).all(|i| kind(i) != 'v')
+                    && TIME_NOUNS.contains(&toks[first - 1].to_lowercase().as_str())));
+        if third && !opener {
+            all += 1;
+            oxford += comma as usize;
+        }
+    }
+    (oxford, all)
+}
+
 pub fn scalar(doc: &Doc, tagger: &Tagger<'_>, v: &mut [f32]) {
     debug_assert_eq!(v.len(), N_SCALAR);
     let words: Vec<String> = doc
@@ -180,16 +272,20 @@ pub fn scalar(doc: &Doc, tagger: &Tagger<'_>, v: &mut [f32]) {
     for w in &words {
         *freq.entry(w.as_str()).or_insert(0) += 1;
     }
-    let hapax = freq.values().filter(|c| **c == 1).count();
-    set("hapax_rate", hapax as f64 / freq.len().max(1) as f64);
+    set("hapax_rate", hapax_rate(&words));
     let contractions = doc
-        .tokens()
-        .filter(|t| t.starts_with('\'') || t.eq_ignore_ascii_case("n't"))
+        .tagged()
+        .filter(|(t, id)| {
+            t.eq_ignore_ascii_case("n't")
+                || (t.starts_with('\'')
+                    && t[1..].starts_with(char::is_alphabetic)
+                    && tagger.tag_name(*id) != "POS")
+        })
         .count();
     set("contraction_rate", contractions as f64 * per1k);
 
     // --- rhythm ---
-    let mut lens = doc.sentence_lengths();
+    let mut lens = sentence_lengths(doc);
     set("sent_len_mean", mean(&lens));
     set("sent_len_sd", sd(&lens));
     let m = mean(&lens);
@@ -222,7 +318,7 @@ pub fn scalar(doc: &Doc, tagger: &Tagger<'_>, v: &mut [f32]) {
     let mut counts: HashMap<char, usize> = HashMap::new();
     for t in doc.tokens() {
         for c in t.chars() {
-            if c.is_ascii_punctuation() || c == '\u{2014}' {
+            if c.is_ascii_punctuation() {
                 *counts.entry(c).or_insert(0) += 1;
             }
         }
@@ -234,9 +330,9 @@ pub fn scalar(doc: &Doc, tagger: &Tagger<'_>, v: &mut [f32]) {
     set("exclamation_per_1k", c('!') * per1k);
     set("question_per_1k", c('?') * per1k);
     set("paren_per_1k", (c('(') + c(')')) * per1k);
-    // Normalization rewrites em dashes to " -- ", so both spellings land here.
-    let dashes = doc.tokens().filter(|t| *t == "--").count() as f64 + c('\u{2014}');
-    set("dash_per_1k", dashes * per1k);
+    // Normalization rewrites every dash to " -- ".
+    let dashes = doc.tokens().filter(|t| *t == "--").count();
+    set("dash_per_1k", dashes as f64 * per1k);
     set(
         "ellipsis_per_1k",
         doc.tokens().filter(|t| t.contains("...")).count() as f64 * per1k,
@@ -254,16 +350,10 @@ pub fn scalar(doc: &Doc, tagger: &Tagger<'_>, v: &mut [f32]) {
     );
     set("url_per_1k", s.urls as f64 * per1k);
     set("emphasis_per_1k", s.emphasis as f64 * per1k);
-    let q = (s.curly_quotes + s.straight_quotes) as f64;
-    set(
-        "curly_quote_pref",
-        if q > 0.0 { s.curly_quotes as f64 / q } else { 0.0 },
-    );
-    let d = (s.em_dashes + s.double_hyphens) as f64;
-    set(
-        "em_dash_pref",
-        if d > 0.0 { s.em_dashes as f64 / d } else { 0.0 },
-    );
+    let quotes = s.curly_quotes + s.straight_quotes;
+    set("curly_quote_pref", preference(s.curly_quotes as f64, quotes as f64));
+    let dashes = s.em_dashes + s.double_hyphens;
+    set("em_dash_pref", preference(s.em_dashes as f64, dashes as f64));
 
     // --- syntax, via the M0 tagger ---
     let ntok = doc.sentences.iter().map(|s| s.tokens.len()).sum::<usize>().max(1) as f64;
@@ -289,9 +379,6 @@ pub fn scalar(doc: &Doc, tagger: &Tagger<'_>, v: &mut [f32]) {
     // Passive voice: a past participle governed by a form of "be". Checking a
     // short left window rather than just the previous token catches "was
     // quietly rewritten" and "has been written".
-    const BE: &[&str] = &[
-        "be", "am", "is", "are", "was", "were", "been", "being", "get", "got", "gets",
-    ];
     let mut passives = 0usize;
     let mut nominalizations = 0usize;
     for sent in &doc.sentences {
@@ -301,7 +388,7 @@ pub fn scalar(doc: &Doc, tagger: &Tagger<'_>, v: &mut [f32]) {
                 let lo = i.saturating_sub(4);
                 if sent.tokens[lo..i]
                     .iter()
-                    .any(|w| BE.contains(&w.to_lowercase().as_str()))
+                    .any(|w| BE_FORMS.contains(&w.to_lowercase().as_str()))
                 {
                     passives += 1;
                 }
@@ -324,15 +411,12 @@ pub fn scalar(doc: &Doc, tagger: &Tagger<'_>, v: &mut [f32]) {
     set("passive_per_1k", passives as f64 * per1k);
     set("nominalization_per_1k", nominalizations as f64 * per1k);
 
-    const P1SG: &[&str] = &["i", "me", "my", "mine", "myself"];
-    const P1PL: &[&str] = &["we", "us", "our", "ours", "ourselves"];
-    const P2: &[&str] = &["you", "your", "yours", "yourself", "yourselves"];
     let count_in = |set: &[&str]| {
         words.iter().filter(|w| set.contains(&w.as_str())).count() as f64
     };
-    set("pron_1sg_per_1k", count_in(P1SG) * per1k);
-    set("pron_1pl_per_1k", count_in(P1PL) * per1k);
-    set("pron_2nd_per_1k", count_in(P2) * per1k);
+    set("pron_1sg_per_1k", count_in(FIRST_SINGULAR) * per1k);
+    set("pron_1pl_per_1k", count_in(FIRST_PLURAL) * per1k);
+    set("pron_2nd_per_1k", count_in(SECOND_PERSON) * per1k);
 
     let mut open_conj = 0usize;
     let mut open_subj = 0usize;
@@ -368,7 +452,7 @@ pub fn scalar(doc: &Doc, tagger: &Tagger<'_>, v: &mut [f32]) {
     set("sent_len_iqr", percentile(&lens, 0.75) - percentile(&lens, 0.25));
     // A short sentence landing right after a long one is the most audible
     // rhythmic move there is, and the one uncalibrated prose never makes.
-    let raw_lens = doc.sentence_lengths();
+    let raw_lens = sentence_lengths(doc);
     let mut swings = 0usize;
     for w in raw_lens.windows(2) {
         if w[0] > 25.0 && w[1] < 8.0 {
@@ -381,22 +465,12 @@ pub fn scalar(doc: &Doc, tagger: &Tagger<'_>, v: &mut [f32]) {
     );
 
     // --- punctuation, completed ---
-    let mut series = 0usize;
-    let mut oxford = 0usize;
-    for sent in &doc.sentences {
-        let commas = sent.tokens.iter().filter(|t| *t == ",").count();
-        if commas < 2 {
-            continue;
-        }
-        for w in sent.tokens.windows(2) {
-            if w[0] == "," && (w[1].eq_ignore_ascii_case("and") || w[1].eq_ignore_ascii_case("or"))
-            {
-                oxford += 1;
-            }
-        }
-        series += 1;
-    }
-    set("oxford_comma_rate", oxford as f64 / series.max(1) as f64);
+    let (oxford, all) = doc
+        .sentences
+        .iter()
+        .map(|s| series(s, tagger))
+        .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    set("oxford_comma_rate", preference(oxford as f64, all as f64));
     // Possessives only, identified by the POS tag rather than by counting
     // apostrophes: an apostrophe count is dominated by contractions and would
     // just restate contraction_rate, double-weighting one habit in §8.2.
@@ -408,7 +482,8 @@ pub fn scalar(doc: &Doc, tagger: &Tagger<'_>, v: &mut [f32]) {
     let allcaps = doc
         .tokens()
         .filter(|t| {
-            t.chars().count() > 1
+            !is_placeholder(t)
+                && t.chars().count() > 1
                 && t.chars().all(|ch| !ch.is_alphabetic() || ch.is_uppercase())
                 && t.chars().any(char::is_alphabetic)
         })
@@ -416,23 +491,25 @@ pub fn scalar(doc: &Doc, tagger: &Tagger<'_>, v: &mut [f32]) {
     set("allcaps_per_1k", allcaps as f64 * per1k);
     let digit_nums = doc
         .tokens()
-        .filter(|t| t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false))
+        .filter(|t| *t == NUM_SENTINEL || t.starts_with(|c: char| c.is_ascii_digit()))
         .count();
-    const NUMBER_WORDS: &[&str] = &[
-        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
-        "eleven", "twelve", "twenty", "thirty", "forty", "fifty", "hundred", "thousand",
-    ];
     let word_nums = words
         .iter()
         .filter(|w| NUMBER_WORDS.contains(&w.as_str()))
         .count();
     set(
         "numeral_rate",
-        digit_nums as f64 / (digit_nums + word_nums).max(1) as f64,
+        preference(digit_nums as f64, (digit_nums + word_nums) as f64),
     );
 
     // --- syntax, completed ---
-    let subordinators = tc(&["IN", "WDT", "WRB"]);
+    let subordinators = tc(&["WDT", "WRB", "WP"])
+        + doc
+            .tagged()
+            .filter(|(t, id)| {
+                tagger.tag_name(*id) == "IN" && SUBORDINATORS.contains(&t.to_lowercase().as_str())
+            })
+            .count() as f64;
     set("subordinator_per_sentence", subordinators / nsent);
     let expletives = tc(&["EX"])
         + doc
@@ -491,19 +568,8 @@ pub fn scalar(doc: &Doc, tagger: &Tagger<'_>, v: &mut [f32]) {
     let boosters = lookup(BOOSTERS);
     set("hedge_per_1k", hedges * per1k);
     set("booster_per_1k", boosters * per1k);
-    set(
-        "hedge_booster_ratio",
-        if hedges + boosters > 0.0 {
-            hedges / (hedges + boosters)
-        } else {
-            0.0
-        },
-    );
-    const P3: &[&str] = &[
-        "he", "him", "his", "she", "her", "hers", "they", "them", "their", "theirs", "it",
-        "its",
-    ];
-    set("pron_3rd_per_1k", lookup(P3) * per1k);
+    set("hedge_booster_ratio", preference(hedges, hedges + boosters));
+    set("pron_3rd_per_1k", lookup(THIRD_PERSON) * per1k);
 }
 
 #[cfg(test)]
