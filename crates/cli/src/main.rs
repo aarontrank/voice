@@ -105,7 +105,7 @@ struct Cli {
     #[arg(long = "ls-corpus")]
     ls_corpus: bool,
 
-    /// Register tags for ingested documents
+    /// Register tags: given to ingested documents, or the register to compare with or list
     #[arg(long, value_name = "TAG", value_delimiter = ',')]
     tag: Vec<String>,
 
@@ -666,7 +666,7 @@ fn run(cli: &Cli) -> Result<u8, Error> {
     }
 
     if cli.ls_corpus {
-        return report::ls_corpus(&ps, &filter(cli), cli.json);
+        return report::ls_corpus(&ps, &filter(cli), &cli.tag, cli.json);
     }
 
     if !cli.ingest.is_empty() {

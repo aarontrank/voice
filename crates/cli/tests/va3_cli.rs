@@ -254,6 +254,23 @@ fn dates_are_refused_where_they_would_be_ignored() {
     assert_eq!(listed.as_array().unwrap().len(), 2);
 }
 
+#[test]
+fn ls_corpus_lists_only_the_tags_asked_for() {
+    let t = Temp::new("lstag");
+    for (i, tag) in ["essay", "letter", "letter,draft"].iter().enumerate() {
+        let f = t.file(&format!("d{i}.md"), prose(i, 200));
+        t.ok(&["-p", "w", "-i", &f, "--tag", tag, "--quiet"]);
+    }
+    let count = |tag: &str| {
+        let args = ["-p", "w", "--ls-corpus", "--json", "--tag", tag];
+        t.json(&args).as_array().unwrap().len()
+    };
+    assert_eq!((count("essay"), count("letter"), count("poem")), (1, 2, 0));
+    assert_eq!(count("essay,draft"), 2, "either tag");
+    assert_eq!(count("whole"), 3, "'whole' is every register, as elsewhere");
+    assert!(t.ok(&["-p", "w", "--ls-corpus", "--tag", "poem"]).contains("no archived documents"));
+}
+
 /// A .docx with one stored (uncompressed) entry, which needs no zip library.
 fn docx(text: &str) -> Vec<u8> {
     let name = b"word/document.xml";
