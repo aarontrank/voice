@@ -197,7 +197,8 @@ impl ProfileStore {
     /// rebuilt from it, which is what makes the feature registry free to change.
     pub fn archive(&self, sha: &str, ext: &str, raw: &[u8], normalized: &str) -> Result<()> {
         let rp = self.raw_path(sha, ext);
-        if !rp.exists() {
+        // A writer killed mid-copy leaves a short file under the right name.
+        if std::fs::metadata(&rp).map_or(true, |m| m.len() != raw.len() as u64) {
             io(std::fs::write(&rp, raw), &rp)?;
             restrict(&rp, 0o600)?;
         }
@@ -230,7 +231,10 @@ impl ProfileStore {
         crate::extract::text_of(std::path::Path::new(&name), &raw)
     }
 
+    /// The manifest goes first: a record whose original is gone would make every
+    /// later rebuild fail.
     pub fn forget(&self, sha: &str, ext: &str) -> Result<()> {
+        self.manifest.remove(sha)?;
         let _ = std::fs::remove_file(self.raw_path(sha, ext));
         let _ = std::fs::remove_file(self.norm_path(sha));
         let cache = self.dir.join("cache");
@@ -246,7 +250,7 @@ impl ProfileStore {
                 }
             }
         }
-        self.manifest.remove(sha)
+        Ok(())
     }
 }
 

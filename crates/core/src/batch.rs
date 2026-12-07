@@ -45,10 +45,25 @@ pub struct Report {
     pub rebuilt: bool,
 }
 
-/// Shared by CLI writers. A crash leaves a lock requiring explicit recovery;
-/// never silently admit a second writer while the first might still be alive.
-pub struct Lock(PathBuf);
+/// Shared by CLI writers. Never admits a second writer while the first might
+/// still be alive.
+pub struct Lock {
+    path: PathBuf,
+    marker: PathBuf,
+}
 impl Lock {
+    /// An earlier writer died part way, so the profile's manifest and vectors may
+    /// disagree: call `ingest::rebuild_vectors` before relying on them, then
+    /// `repaired`.
+    pub fn needs_repair(&self) -> bool {
+        self.marker.exists()
+    }
+    pub fn repaired(&self) -> Result<()> {
+        if self.needs_repair() {
+            io(std::fs::remove_file(&self.marker), &self.marker)?;
+        }
+        Ok(())
+    }
     pub fn acquire(st: &Store, name: &str) -> Result<Self> {
         Store::validate_name(name)?;
         let journal = st.root().join(format!("{name}.batch-journal.json"));
@@ -59,17 +74,57 @@ impl Lock {
             )));
         }
         let path = st.root().join(format!("{name}.writer-lock"));
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)
-            .map_err(|e| Error::Unsupported(format!("cannot acquire {}: {e}; another writer may be active. If a writer crashed, inspect the batch journal before removing this lock",path.display())))?;
+        let create = || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+        };
+        let mut opened = create();
+        let marker = st.root().join(format!("{name}.needs-repair"));
+        if matches!(&opened, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists) {
+            // Two processes may find the same dead lock, and the slower one must
+            // not delete the faster one's new lock. SQLite's file lock, unlike a
+            // second lock file, is released by the OS if its holder dies.
+            let mutex = st.root().join(".lock-takeover");
+            let guard = rusqlite::Connection::open(&mutex)?;
+            guard.execute_batch("BEGIN EXCLUSIVE")?;
+            let owner = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok());
+            if let Some(pid) = owner.filter(|pid| is_dead(*pid)) {
+                // Outlives this process, which may fail before it can repair.
+                io(std::fs::write(&marker, ""), &marker)?;
+                io(std::fs::remove_file(&path), &path)?;
+                eprintln!(
+                    "the last writer of '{name}' (process {pid}) died without finishing; \
+                     taking over its lock"
+                );
+            }
+            opened = create();
+        }
+        let mut f = opened.map_err(|e| Error::Unsupported(format!("cannot acquire {}: {e}; another writer may be active. If none is, remove this file and run --rebuild",path.display())))?;
         use std::io::Write;
         io(writeln!(f, "{}", std::process::id()), &path)?;
-        Ok(Self(path))
+        Ok(Self { path, marker })
     }
 }
 impl Drop for Lock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(&self.path);
     }
+}
+/// Whether no process has this PID. Any doubt counts as alive.
+// kiss: one machine per store; record a host name in the lock if stores are ever shared.
+fn is_dead(pid: u32) -> bool {
+    if Path::new("/proc/self").exists() {
+        return !Path::new(&format!("/proc/{pid}")).exists();
+    }
+    // `kill -0` also fails for another user's live process; `ps` does not.
+    std::process::Command::new("ps")
+        .args(["-o", "pid=", "-p", &pid.to_string()])
+        .output()
+        .is_ok_and(|o| o.status.code() == Some(1) && o.stdout.is_empty() && o.stderr.is_empty())
 }
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     io(std::fs::create_dir_all(to), to)?;
@@ -90,7 +145,23 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     }
     Ok(())
 }
-struct Stage(PathBuf);
+pub(crate) struct Stage(PathBuf);
+impl Stage {
+    /// A scratch store beside the live profiles, so a finished profile can be
+    /// renamed into place. Removed on drop unless `swap_in` takes it.
+    pub(crate) fn open(st: &Store) -> Result<(Stage, Store)> {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let stage = Stage(
+            st.root()
+                .join(format!(".batch-{}-{nonce}", std::process::id())),
+        );
+        let scratch = Store::open(Some(stage.0.clone()))?;
+        Ok((stage, scratch))
+    }
+}
 impl Drop for Stage {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -200,30 +271,23 @@ pub fn run(
             ));
         }
     }
-    let _lock = if dry {
+    let lock = if dry {
         None
     } else {
         Some(Lock::acquire(st, name)?)
     };
+    let repair = lock.as_ref().is_some_and(Lock::needs_repair) && st.exists(name);
     let planned = plan(st, name, &batch, dry)?;
-    if dry || (planned.changed == 0 && planned.removed == 0 && batch.default_register.is_none()) {
+    if dry || (!repair && planned.changed == 0 && planned.removed == 0 && batch.default_register.is_none()) {
         return Ok(planned);
     }
-    if planned.changed == 0 && planned.removed == 0 && st.exists(name) {
+    if !repair && planned.changed == 0 && planned.removed == 0 && st.exists(name) {
         let live = st.open_profile(name)?;
         if batch.default_register.as_ref() == live.manifest.meta("default_register")?.as_ref() {
             return Ok(planned);
         }
     }
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let stage = Stage(
-        st.root()
-            .join(format!(".batch-{}-{nonce}", std::process::id())),
-    );
-    let scratch = Store::open(Some(stage.0.clone()))?;
+    let (stage, scratch) = Stage::open(st)?;
     if st.exists(name) {
         let live = st.open_profile(name)?;
         live.manifest.checkpoint()?;
@@ -234,6 +298,10 @@ pub fn run(
     }
     let ps = scratch.open_profile(name)?;
     let tg = tagger::embedded();
+    let window = ingest::stored_window(&ps)?;
+    if repair {
+        ingest::rebuild_vectors(&ps, &tg)?;
+    }
     let mut report = Report {
         changed: 0,
         unchanged: 0,
@@ -338,16 +406,16 @@ pub fn run(
         .default_register
         .as_ref()
         .is_some_and(|t| current_setting.as_ref() != Some(t));
-    if report.changed == 0 && report.removed == 0 && !setting_changed {
+    if !repair && report.changed == 0 && report.removed == 0 && !setting_changed {
         return Ok(report);
     }
-    if report.changed > 0 || report.removed > 0 {
+    if repair || report.changed > 0 || report.removed > 0 {
         if !quiet {
             eprintln!("rebuilding once, then calibrating whole profile and registers...");
         }
         let bg = background::Background::load(st.root())?;
-        profile::rebuild_full(&ps, &Filter::default(), &bg, &tg)?;
-        calibrate::recalibrate(&ps, &Filter::default(), &bg, seed)?;
+        profile::rebuild_full(&ps, &window, &bg, &tg)?;
+        calibrate::recalibrate(&ps, &window, &bg, seed)?;
         report.rebuilt = true;
     }
     if let Some(t) = batch.default_register {
@@ -361,9 +429,20 @@ pub fn run(
     }
     ps.manifest.checkpoint()?;
     drop(ps);
+    swap_in(st, name, stage)?;
+    if let Some(lock) = &lock {
+        lock.repaired()?;
+    }
+    Ok(report)
+}
+
+/// Replaces the live profile with the one in `stage`, all or nothing. A crash
+/// part way leaves the journal, which blocks writers until someone recovers it.
+pub(crate) fn swap_in(st: &Store, name: &str, stage: Stage) -> Result<()> {
     let live = st.profile_dir(name);
-    let prepared = scratch.profile_dir(name);
-    let backup = st.root().join(format!(".batch-backup-{name}-{nonce}"));
+    let prepared = stage.0.join("profiles").join(name);
+    let id = stage.0.file_name().unwrap().to_string_lossy();
+    let backup = st.root().join(format!("{id}-backup-{name}"));
     let journal = st.root().join(format!("{name}.batch-journal.json"));
     io(
         std::fs::write(
@@ -396,5 +475,5 @@ pub fn run(
             let _ = std::fs::remove_dir(stage_root);
         }
     }
-    Ok(report)
+    Ok(())
 }

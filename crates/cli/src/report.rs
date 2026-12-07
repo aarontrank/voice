@@ -6,7 +6,8 @@ use voice_analyzer_core::calibrate::Calibration;
 use voice_analyzer_core::error::Error;
 use voice_analyzer_core::features::{self, Family};
 use voice_analyzer_core::ingest::IngestReport;
-use voice_analyzer_core::profile::Profile;
+use voice_analyzer_core::exemplars::Passage;
+use voice_analyzer_core::profile::{FeatureStats, Profile};
 use voice_analyzer_core::store::manifest::Filter;
 use voice_analyzer_core::store::{ProfileStore, Store};
 use voice_analyzer_core::{profile, tagger};
@@ -254,46 +255,59 @@ fn coverage_advice(p: &Profile) {
 
 pub fn stats(
     ps: &ProfileStore,
-    f: &Filter,
+    p: &Profile,
+    register: Option<&str>,
     cal: Option<&Calibration>,
     as_json: bool,
+    full: bool,
 ) -> Result<u8, Error> {
-    let p = match profile::load(ps)? {
-        Some(p) => p,
-        None => {
-            println!("profile '{}' has nothing ingested yet", ps.name);
-            return Ok(OK);
-        }
-    };
-
-    // profile.json is derived from vectors.bin, so a registry change makes these
-    // numbers stale rather than wrong-looking. Reporting them as current would be
-    // exactly the silent incomparability §4 exists to prevent.
-    let current = voice_analyzer_core::features::schema_version();
-    if p.schema_version != current {
-        return Err(Error::SchemaMismatch {
-            stored: p.schema_version,
-            current,
-        });
+    let docs = ps.manifest.list(&Filter {
+        since: p.since.clone(),
+        until: p.until.clone(),
+        tag: register.map(str::to_string),
+        include_short: false,
+    })?;
+    let (mut doc_count, mut words, mut sentences) = (p.doc_count, p.word_count, p.sentence_count);
+    let stats = feature_stats(p, register);
+    if register.is_some() {
+        doc_count = docs.len();
+        words = docs.iter().map(|d| d.words).sum();
+        sentences = docs.iter().map(|d| d.sentences).sum();
     }
 
     if as_json {
+        let mut v = serde_json::to_value(p)?;
+        v["doc_count"] = json!(doc_count);
+        v["word_count"] = json!(words);
+        v["sentence_count"] = json!(sentences);
+        v["features"] = json!(stats);
+        let mut cal = serde_json::to_value(cal)?;
+        if !full {
+            // Thousands of columns that exist to be compared, not read.
+            v["features"] = json!(stats.get(..features::N_SCALAR).unwrap_or(stats));
+            drop_key(&mut v, "registers", "features");
+            drop_key(&mut cal, "by_length", "scalar");
+        }
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({"profile": p, "calibration": cal}))?
+            serde_json::to_string_pretty(
+                &json!({"profile": v, "register_used": register, "calibration": cal})
+            )?
         );
         return Ok(OK);
     }
 
-    let docs = ps.manifest.list(f)?;
     println!("profile      {}", p.name);
     println!(
         "corpus       {} documents, {} words, {} sentences",
-        p.doc_count,
-        thousands(p.word_count),
-        thousands(p.sentence_count)
+        doc_count,
+        thousands(words),
+        thousands(sentences)
     );
-    println!("adequacy     {}", p.adequacy());
+    match register {
+        Some(t) => println!("register     {t} (phrases below are the whole profile's)"),
+        None => println!("adequacy     {}", p.adequacy()),
+    }
     println!("built        {}", p.built_at);
     println!(
         "schema       features {:x}, tagger v{}",
@@ -337,6 +351,8 @@ pub fn stats(
         for n in &c.notes {
             println!("  note: {n}");
         }
+    } else if let Some(t) = register {
+        println!("\nCALIBRATION\n  register '{t}' has no usable calibration of its own: -a gives no score");
     }
 
     if !p.idiolect.signatures.is_empty() {
@@ -404,8 +420,8 @@ pub fn stats(
     // Only the interpretable families are printed. The function-word, POS-gram
     // and character-gram blocks are thousands of columns that exist to be
     // compared, not read; dumping them would bury the ones a person can act on.
-    for (_, col) in features::interpretable() {
-        let Some(s) = p.feature(&col.name) else {
+    for (i, col) in features::interpretable() {
+        let Some(s) = stats.get(i) else {
             continue;
         };
         let fam = col.family.as_str();
@@ -432,6 +448,59 @@ pub fn stats(
         features::blocks::N_CHARGRAMS,
     );
     println!("tagger: {} PTB tags", tagger::embedded().n_tags());
+    Ok(OK)
+}
+
+/// Removes `key` from every object in the array `v[list]`, if there is one.
+fn drop_key(v: &mut serde_json::Value, list: &str, key: &str) {
+    for item in v.get_mut(list).and_then(|l| l.as_array_mut()).into_iter().flatten() {
+        if let Some(o) = item.as_object_mut() {
+            o.remove(key);
+        }
+    }
+}
+
+/// The columns of one register, or of the whole profile.
+fn feature_stats<'a>(p: &'a Profile, register: Option<&str>) -> &'a [FeatureStats] {
+    match register.and_then(|t| p.register(t)) {
+        Some(r) => &r.features,
+        None => &p.features,
+    }
+}
+
+pub fn exemplars(
+    p: &Profile,
+    register: Option<&str>,
+    found: &[Passage],
+    as_json: bool,
+) -> Result<u8, Error> {
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "schema": "voice_analyzer.exemplars/1",
+                "profile": p.name,
+                "register_used": register,
+                "passages": found,
+            }))?
+        );
+        return Ok(OK);
+    }
+    if found.is_empty() {
+        println!("no passage in '{}' shares a subject with this text", p.name);
+        return Ok(OK);
+    }
+    println!("Read these for the voice. Copied sentences are caught by the copying check.");
+    for (i, e) in found.iter().enumerate() {
+        println!(
+            "\n--- {}. {} ({}, {} words)\n\n{}",
+            i + 1,
+            e.title,
+            e.date,
+            e.words,
+            e.text
+        );
+    }
     Ok(OK)
 }
 
@@ -500,15 +569,17 @@ fn heat(score: u8) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn analyze(
     path: &std::path::Path,
     p: &Profile,
     bg: &voice_analyzer_core::background::Background,
     cal: Option<&Calibration>,
     r: &voice_analyzer_core::score::Scored,
+    no_score: Option<&str>,
     rivals: &[(String, Option<u8>)],
     as_json: bool,
-) -> Result<u8, Error> {
+) -> Result<(), Error> {
     let below_floor = p.below_scoring_floor();
     let d = &r.distances;
 
@@ -520,6 +591,7 @@ pub fn analyze(
                 "profile": p.name,
                 "candidate": path.to_string_lossy(),
                 "score": r.score,
+                "no_score_reason": no_score,
                 "style_score": r.style_score,
                 "copy_penalty": r.copy_penalty,
                 "passage_mean_ci95": r.passage_mean_ci95,
@@ -563,11 +635,7 @@ pub fn analyze(
                 },
             }))?
         );
-        return Ok(if below_floor && r.score.is_none() {
-            3
-        } else {
-            OK
-        });
+        return Ok(());
     }
 
     println!("candidate    {}", path.display());
@@ -625,19 +693,7 @@ pub fn analyze(
             }
         }
         None => {
-            println!("NO SCORE");
-            if below_floor {
-                println!(
-                    "  profile holds {} documents / {} words, below the floor of 10 / 15,000.",
-                    p.doc_count,
-                    thousands(p.word_count)
-                );
-            }
-            if let Some(c) = cal {
-                for n in &c.notes {
-                    println!("  {n}");
-                }
-            }
+            println!("NO SCORE\n  {}.", no_score.unwrap_or("no reason recorded"));
             println!("  The deviations below need only per-feature means, so they still apply.");
         }
     }
@@ -798,11 +854,7 @@ pub fn analyze(
              own reading for better-grounded numbers (--build-background)."
         );
     }
-    Ok(if below_floor && r.score.is_none() {
-        3
-    } else {
-        OK
-    })
+    Ok(())
 }
 
 pub fn compare(
@@ -890,11 +942,13 @@ pub fn compare(
 
 pub fn explain(
     p: &Profile,
+    register: Option<&str>,
     what: &str,
-    candidate: Option<&(Vec<f32>, voice_analyzer_core::background::Background, u64)>,
+    candidate: Option<&(Vec<f32>, u64)>,
     as_json: bool,
 ) -> Result<u8, Error> {
     let want = what.to_lowercase();
+    let stats = feature_stats(p, register);
     // Accept either a family name or a single feature.
     let cols: Vec<(usize, &voice_analyzer_core::features::Column)> = features::interpretable()
         .filter(|(_, c)| c.family.as_str() == want || c.name == want)
@@ -916,33 +970,36 @@ pub fn explain(
         let rows: Vec<_> = cols
             .iter()
             .filter_map(|(i, c)| {
-                let st = p.feature(&c.name)?;
+                let st = stats.get(*i)?;
                 Some(json!({
                     "feature": c.name, "family": c.family.as_str(), "unit": c.unit,
                     "author_mean": st.mean, "author_sd": st.sd,
                     "author_p10": st.p10, "author_p50": st.p50, "author_p90": st.p90,
-                    "yours": candidate.map(|(v, _, _)| v.get(*i).copied().unwrap_or(0.0)),
+                    "yours": candidate.map(|(v, _)| v.get(*i).copied().unwrap_or(0.0)),
                 }))
             })
             .collect();
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({"profile": p.name, "features": rows}))?
+            serde_json::to_string_pretty(&json!({"profile": p.name, "register_used": register, "features": rows}))?
         );
         return Ok(OK);
     }
 
     println!("profile      {}", p.name);
+    if let Some(t) = register {
+        println!("register     {t}");
+    }
     println!("explaining   {what}\n");
     match candidate {
-        Some((v, _, words)) => {
+        Some((v, words)) => {
             println!("candidate    {} words\n", thousands(*words));
             println!(
                 "  {:<26} {:>10} {:>10} {:>18}  {}",
                 "FEATURE", "YOURS", "AUTHOR", "AUTHOR 10-90", "UNIT"
             );
             for (i, c) in &cols {
-                let Some(st) = p.feature(&c.name) else {
+                let Some(st) = stats.get(*i) else {
                     continue;
                 };
                 let mine = v.get(*i).copied().unwrap_or(0.0) as f64;
@@ -964,8 +1021,8 @@ pub fn explain(
                 "  {:<26} {:>10} {:>10} {:>18}  {}",
                 "FEATURE", "MEAN", "SD", "10th-90th", "UNIT"
             );
-            for (_, c) in &cols {
-                let Some(st) = p.feature(&c.name) else {
+            for (i, c) in &cols {
+                let Some(st) = stats.get(*i) else {
                     continue;
                 };
                 println!(
