@@ -28,6 +28,8 @@ fn main() {
             "background_stats.json",
             "background_impostors.bin",
             "background_phrases.bin",
+            "background_windows.bin",
+            "background_windows.json",
         ] {
             if !root.join(f).exists() {
                 missing.push((

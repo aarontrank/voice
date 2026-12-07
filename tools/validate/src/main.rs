@@ -1,8 +1,5 @@
-//! §14's statistical validation, and the D7 weight-fitting experiment.
-//!
-//! Everything until now has been tested against synthetic corpora, which can
-//! only show that the machinery runs. This measures whether it *works*: can the
-//! tool tell six genuinely distinct authors apart?
+//! §14's statistical validation: can the tool tell six distinct authors apart,
+//! at every draft length, on books it has not seen?
 //!
 //! Each author is trained on one book and tested on a different one. Training
 //! and testing on the same book would leak topic, character names and setting,
@@ -11,18 +8,33 @@
 //! Caveat worth stating: these are pre-1929 novels, chosen because they are
 //! unambiguously distinct voices in the public domain. They are not the register
 //! this tool is built for, and the absolute numbers will differ on contemporary
-//! prose. What transfers is the comparison — fixed weights against fitted ones.
+//! prose. Exits 1 when a figure is outside its floor.
 //!
-//!   cargo run --release -p validate -- data/validation
+//!   cargo run --release -p validate -- data/validation [background-texts]
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use voice_analyzer_core::calibrate::{self, CalibrationInput};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use voice_analyzer_core::background::{self, Background};
+use voice_analyzer_core::calibrate::windows::{spread, LENGTHS};
+use voice_analyzer_core::calibrate::{self, Calibration};
 use voice_analyzer_core::store::manifest::Filter;
-use voice_analyzer_core::store::vectors::Vectors;
-use voice_analyzer_core::{background, features, ingest, normalize, profile, score, store, tagger};
+use voice_analyzer_core::{ingest, normalize, profile, score, store, tagger};
 
 const DOC_WORDS: usize = 2000;
+const TRAINING_DOCS: usize = 30;
+const TESTS_PER_LENGTH: usize = 12;
+
+/// Per length: lowest acceptable AUC, lowest share of the author's own text that
+/// passes, highest share of other people's that does. Set a little outside the
+/// figures measured with the shipped background, and checked only with it.
+const FLOORS: [(f64, f64, f64); 5] = [
+    (0.72, 0.42, 0.28),
+    (0.70, 0.33, 0.24),
+    (0.76, 0.36, 0.12),
+    (0.78, 0.26, 0.10),
+    (0.80, 0.33, 0.08),
+];
 
 /// Gutenberg wraps each text in a licence header and footer that would
 /// otherwise be ingested as the author's prose.
@@ -35,13 +47,27 @@ fn strip_boilerplate(t: &str) -> String {
     t[start.min(end)..end].to_string()
 }
 
-fn chunk(text: &str, words_per: usize) -> Vec<String> {
-    let words: Vec<&str> = text.split_whitespace().collect();
-    words
-        .chunks(words_per)
-        .filter(|c| c.len() > words_per / 2)
-        .map(|c| c.join(" "))
-        .collect()
+/// Cuts a text on paragraph boundaries into pieces of at least `words` words.
+fn pieces(text: &str, words: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let (mut piece, mut n) = (String::new(), 0);
+    for para in text.replace("\r\n", "\n").split("\n\n") {
+        n += para.split_whitespace().count();
+        piece.push_str(para);
+        piece.push_str("\n\n");
+        if n >= words {
+            out.push(std::mem::take(&mut piece));
+            n = 0;
+        }
+    }
+    out
+}
+
+/// `want` of `xs`, evenly spaced.
+fn sample(xs: Vec<String>, want: usize) -> Vec<String> {
+    let take = spread(&vec![1; xs.len()], want);
+    let picked = xs.into_iter().zip(take).filter(|(_, t)| *t > 0);
+    picked.map(|(x, _)| x).collect()
 }
 
 fn auc(pos: &[f64], neg: &[f64]) -> f64 {
@@ -63,301 +89,151 @@ fn auc(pos: &[f64], neg: &[f64]) -> f64 {
     wins / (pos.len() * neg.len()) as f64
 }
 
-const FAMILIES: [&str; 9] = [
-    "rhythm", "function_words", "punctuation", "char_grams", "syntax", "discourse",
-    "pos_grams", "lexical", "structure",
-];
-
-fn default_weights() -> [f64; 9] {
-    [0.18, 0.16, 0.13, 0.12, 0.12, 0.11, 0.08, 0.08, 0.02]
-}
-
-/// Recombines per-family deviations under a given weighting.
-fn weighted(fams: &BTreeMap<String, f64>, w: &[f64; 9]) -> f64 {
-    let mut num = 0.0;
-    let mut den = 0.0;
-    for (i, name) in FAMILIES.iter().enumerate() {
-        if let Some(d) = fams.get(*name) {
-            num += d * w[i];
-            den += w[i];
-        }
-    }
-    if den > 0.0 {
-        num / den
-    } else {
-        0.0
-    }
-}
-
-/// Coordinate ascent on the family weights, maximizing separation on the
-/// *training* set only. Fitting on the test set would answer a different and
-/// much easier question.
-fn fit_weights(pos: &[BTreeMap<String, f64>], neg: &[BTreeMap<String, f64>]) -> [f64; 9] {
-    let mut w = default_weights();
-    let score_of = |w: &[f64; 9]| {
-        let p: Vec<f64> = pos.iter().map(|f| -weighted(f, w)).collect();
-        let n: Vec<f64> = neg.iter().map(|f| -weighted(f, w)).collect();
-        auc(&p, &n)
-    };
-    let mut best = score_of(&w);
-    for _ in 0..6 {
-        let mut improved = false;
-        for i in 0..9 {
-            for mult in [0.5f64, 0.75, 1.5, 2.0] {
-                let mut cand = w;
-                cand[i] = (w[i] * mult).clamp(0.005, 0.6);
-                let total: f64 = cand.iter().sum();
-                for x in cand.iter_mut() {
-                    *x /= total;
-                }
-                let s = score_of(&cand);
-                if s > best + 1e-6 {
-                    best = s;
-                    w = cand;
-                    improved = true;
-                }
-            }
-        }
-        if !improved {
-            break;
-        }
-    }
-    w
-}
-
-struct Trained {
-    profile: profile::Profile,
-    cal: calibrate::Calibration,
-    _dir: PathBuf,
-}
-
-fn train(root: &PathBuf, author: &str, docs: &[String], bg: &background::Background) -> Option<Trained> {
-    let dir = root.join(format!("train-{author}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("corpus")).ok()?;
+fn train(root: &Path, author: &str, docs: &[String], bg: &Background) -> (profile::Profile, Calibration) {
+    let dir = root.join(author);
+    let corpus = dir.join("corpus");
+    std::fs::create_dir_all(&corpus).expect("temp dir");
     for (i, d) in docs.iter().enumerate() {
-        std::fs::write(dir.join("corpus").join(format!("d{i:03}.txt")), d).ok()?;
+        std::fs::write(corpus.join(format!("d{i:03}.txt")), d).expect("write document");
     }
-    let st = store::Store::open(Some(dir.join("store"))).ok()?;
-    let ps = st.create_profile("a").ok()?;
-    let tg = tagger::embedded();
-    ingest::ingest(&ps, &tg, &[dir.join("corpus")], &ingest::IngestOptions {
+    let st = store::Store::open(Some(dir.join("store"))).expect("store");
+    let ps = st.create_profile("a").expect("profile");
+    let opts = ingest::IngestOptions {
         recursive: true,
         ..Default::default()
-    })
-    .ok()?;
-    let p = profile::rebuild(&ps, &Filter::default()).ok()?;
-    let manifest = ps.manifest.list(&Filter::default()).ok()?;
-    let vectors =
-        Vectors::load(&ps.vectors_path(), features::schema_version(), features::N_FEATURES).ok()?;
-    let cal = calibrate::calibrate(&CalibrationInput {
-        docs: &manifest,
-        vectors: &vectors,
-        background: bg,
-        seed: calibrate::DEFAULT_SEED,
-    });
-    Some(Trained {
-        profile: p,
-        cal,
-        _dir: dir,
-    })
+    };
+    ingest::ingest(&ps, &tagger::embedded(), &[corpus], &opts).expect("ingest");
+    let p = profile::rebuild(&ps, &Filter::default()).expect("profile statistics");
+    let cal = calibrate::recalibrate(&ps, &Filter::default(), bg, calibrate::DEFAULT_SEED);
+    (p, cal.expect("calibration").main)
 }
 
-fn main() {
+/// A background from a directory of texts, to measure how much the choice of
+/// reference writing matters (D4): the shipped one is modern web text.
+fn background_from(dir: &str) -> Background {
+    let texts: Vec<String> = std::fs::read_dir(dir)
+        .expect("background dir")
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .flat_map(|t| pieces(&strip_boilerplate(&t), DOC_WORDS))
+        .collect();
+    let tg = tagger::embedded();
+    let windows = background::windows_from_texts(&texts, &tg);
+    let built = background::vectors_from_texts(texts, &tg);
+    let stats = background::build(dir, 0, built.words, &built.vectors);
+    Background::new(stats, built.vectors, windows, Default::default(), false)
+}
+
+/// One author's figures at one length: AUC, own pass rate, others' pass rate.
+fn measure(
+    p: &profile::Profile,
+    cal: &Calibration,
+    bg: &Background,
+    own: &[String],
+    others: &[&String],
+) -> [f64; 3] {
+    let tg = tagger::embedded();
+    let run = |text: &String| {
+        let r = score::score_document(
+            text, &normalize::Options::default(), &p.stats(), bg, Some(cal), &tg, 0,
+            score::DEFAULT_CHUNK_WORDS, None, calibrate::DEFAULT_SEED, None,
+        );
+        (r.score.unwrap_or(0) as f64, r.passed == Some(true))
+    };
+    let own: Vec<_> = own.iter().map(run).collect();
+    let others: Vec<_> = others.iter().map(|t| run(t)).collect();
+    let scores = |xs: &[(f64, bool)]| xs.iter().map(|x| x.0).collect::<Vec<_>>();
+    let passing = |xs: &[(f64, bool)]| xs.iter().filter(|x| x.1).count() as f64 / xs.len() as f64;
+    [auc(&scores(&own), &scores(&others)), passing(&own), passing(&others)]
+}
+
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let data = PathBuf::from(args.first().cloned().unwrap_or("data/validation".into()));
-    let root = std::env::temp_dir().join("voice_analyzer-validate");
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).expect("temp dir");
+    let bg = match args.get(1) {
+        Some(dir) => background_from(dir),
+        None => Background::bootstrap().expect("background"),
+    };
+    println!("background: {} ({} documents)", bg.stats.source, bg.stats.docs);
 
-    // author -> [work -> documents]
-    let mut works: BTreeMap<String, Vec<(String, Vec<String>)>> = BTreeMap::new();
-    let entries = std::fs::read_dir(&data).expect("validation corpus directory");
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        let Some((author, rest)) = name.split_once("__") else {
-            continue;
-        };
-        let title = rest.trim_end_matches(".txt").to_string();
-        let Ok(raw) = std::fs::read_to_string(e.path()) else {
-            continue;
-        };
-        let docs = chunk(&strip_boilerplate(&raw), DOC_WORDS);
-        works.entry(author.to_string()).or_default().push((title, docs));
+    let mut works: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&data)
+        .expect("validation corpus directory")
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    files.sort();
+    for f in files {
+        let name = f.file_name().unwrap_or_default().to_string_lossy().to_string();
+        if let (Some((author, _)), Ok(raw)) = (name.split_once("__"), std::fs::read_to_string(&f)) {
+            works.entry(author.into()).or_default().push(strip_boilerplate(&raw));
+        }
     }
     works.retain(|_, w| w.len() >= 2);
-    println!("{} authors with 2+ works\n", works.len());
-
-    // Optional second argument: a directory of texts to build a period-matched
-    // background from. This tests D4 directly — the claim that background
-    // quality is a ceiling on score quality. The shipped bootstrap is modern web
-    // text; measuring 19th-century novels against it is exactly the mismatch D4
-    // warns about, so the same experiment run both ways puts a number on it.
-    let bg = match args.get(1) {
-        Some(dir) => {
-            print!("building a period-matched background from {dir}... ");
-            let texts: Vec<String> = std::fs::read_dir(dir)
-                .expect("background dir")
-                .flatten()
-                .filter_map(|e| std::fs::read_to_string(e.path()).ok())
-                .flat_map(|t| chunk(&strip_boilerplate(&t), DOC_WORDS))
-                .collect();
-            let tg0 = tagger::embedded();
-            let built = background::vectors_from_texts(texts, &tg0);
-            let mut stats = background::build(
-                "period-matched validation background",
-                built.vectors.rows(),
-                built.words,
-                &built.vectors,
-            );
-            let mut common: Vec<(String, u32)> = built
-                .phrases
-                .iter()
-                .filter(|(p, c)| **c >= 20 && p.split(' ').count() <= 2)
-                .map(|(p, c)| (p.clone(), *c))
-                .collect();
-            common.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-            common.truncate(1500);
-            stats.common = common;
-            let phrases = voice_analyzer_core::phrases::PhraseTable::build(
-                &built.phrases, built.phrase_total, built.docs, 3, 60_000,
-            );
-            println!("{} documents, {} words", stats.docs, stats.words);
-            background::Background { stats, impostors: built.vectors, phrases, is_bootstrap: false }
-        }
-        None => background::Background::bootstrap().expect("background"),
-    };
-    println!(
-        "background: {} ({} docs)\n",
-        if bg.is_bootstrap { "shipped bootstrap (modern web text)" } else { "period-matched" },
-        bg.stats.docs
-    );
-    let tg = tagger::embedded();
-    let opts = normalize::Options::default();
-
-    // Train each author on their first work; hold the second back entirely.
-    let mut trained: BTreeMap<String, Trained> = BTreeMap::new();
-    for (author, w) in &works {
-        let train_docs: Vec<String> = w[0].1.iter().take(30).cloned().collect();
-        print!("training {author:<10} on {:<14} ({} docs)... ", w[0].0, train_docs.len());
-        match train(&root, author, &train_docs, &bg) {
-            Some(t) => {
-                println!("AUC(cal) {:.3}, pass mark {}", t.cal.auc, t.cal.recommended_threshold);
-                trained.insert(author.clone(), t);
-            }
-            None => println!("FAILED"),
-        }
+    for w in works.values_mut() {
+        w.sort_by_key(|text| std::cmp::Reverse(text.len()));
     }
 
-    // Test set: every author's *second* work.
-    let mut test: Vec<(String, String)> = Vec::new();
-    for (author, w) in &works {
-        for d in w[1].1.iter().take(20) {
-            test.push((author.clone(), d.clone()));
-        }
-    }
-    println!("\n{} held-out test documents from unseen works\n", test.len());
-
-    println!("{:<10} {:>8} {:>10} {:>10} {:>12}", "AUTHOR", "AUC", "own mean", "other mean", "separation");
-    let mut pooled_pos = Vec::new();
-    let mut pooled_neg = Vec::new();
-    let mut fit_rows: Vec<(String, f64, f64)> = Vec::new();
-
-    for (author, t) in &trained {
-        let stats = t.profile.stats();
-        let mut pos = Vec::new();
-        let mut neg = Vec::new();
-        let mut pos_f = Vec::new();
-        let mut neg_f = Vec::new();
-
-        for (owner, text) in &test {
-            let r = score::score_document(
-                text, &opts, &stats, &bg, Some(&t.cal), &tg, 0,
-                score::DEFAULT_CHUNK_WORDS, None, calibrate::DEFAULT_SEED, None,
-            );
-            let s = r.score.unwrap_or(0) as f64;
-            let fams: BTreeMap<String, f64> = r
-                .distances
-                .families
-                .iter()
-                .map(|f| (f.family.clone(), f.deviation))
-                .collect();
-            if owner == author {
-                pos.push(s);
-                pos_f.push(fams);
-            } else {
-                neg.push(s);
-                neg_f.push(fams);
-            }
-        }
-
-        let a = auc(&pos, &neg);
-        let pm = pos.iter().sum::<f64>() / pos.len().max(1) as f64;
-        let nm = neg.iter().sum::<f64>() / neg.len().max(1) as f64;
-        println!("{author:<10} {a:>8.3} {pm:>10.1} {nm:>10.1} {:>12.1}", pm - nm);
-        pooled_pos.extend(pos.iter().copied());
-        pooled_neg.extend(neg.iter().copied());
-
-        // D7: does fitting family weights to this author help on held-out data?
-        let fixed = default_weights();
-        let auc_fixed = {
-            let p: Vec<f64> = pos_f.iter().map(|f| -weighted(f, &fixed)).collect();
-            let n: Vec<f64> = neg_f.iter().map(|f| -weighted(f, &fixed)).collect();
-            auc(&p, &n)
-        };
-        // Fit on the training corpus only: each training document against the
-        // background impostors, never on the held-out books.
-        let mut tr_pos = Vec::new();
-        let mut tr_neg = Vec::new();
-        for d in works[author][0].1.iter().take(30) {
-            let r = score::score_document(
-                d, &opts, &stats, &bg, Some(&t.cal), &tg, 0,
-                score::DEFAULT_CHUNK_WORDS, None, calibrate::DEFAULT_SEED, None,
-            );
-            tr_pos.push(
-                r.distances.families.iter()
-                    .map(|f| (f.family.clone(), f.deviation)).collect::<BTreeMap<_, _>>(),
-            );
-        }
-        for r in 0..bg.impostors.rows().min(120) {
-            if let Some(v) = bg.impostors.row(r) {
-                let d = score::distances(v, &stats, &bg, 0, 0);
-                tr_neg.push(
-                    d.families.iter()
-                        .map(|f| (f.family.clone(), f.deviation)).collect::<BTreeMap<_, _>>(),
-                );
-            }
-        }
-        let fitted = fit_weights(&tr_pos, &tr_neg);
-        let auc_fitted = {
-            let p: Vec<f64> = pos_f.iter().map(|f| -weighted(f, &fitted)).collect();
-            let n: Vec<f64> = neg_f.iter().map(|f| -weighted(f, &fitted)).collect();
-            auc(&p, &n)
-        };
-        fit_rows.push((author.clone(), auc_fixed, auc_fitted));
-    }
-
-    println!("\npooled AUC over all authors: {:.4}", auc(&pooled_pos, &pooled_neg));
-    println!(
-        "  own-author mean score {:.1}, other-author mean {:.1}",
-        pooled_pos.iter().sum::<f64>() / pooled_pos.len().max(1) as f64,
-        pooled_neg.iter().sum::<f64>() / pooled_neg.len().max(1) as f64
-    );
-
-    println!("\n=== D7: fixed family weights vs per-profile fitted ===");
-    println!("{:<10} {:>12} {:>12} {:>10}", "AUTHOR", "fixed", "fitted", "delta");
-    let (mut sf, mut st_) = (0.0, 0.0);
-    for (a, f, ft) in &fit_rows {
-        println!("{a:<10} {f:>12.4} {ft:>12.4} {:>+10.4}", ft - f);
-        sf += f;
-        st_ += ft;
-    }
-    let n = fit_rows.len().max(1) as f64;
-    println!("{:<10} {:>12.4} {:>12.4} {:>+10.4}", "MEAN", sf / n, st_ / n, (st_ - sf) / n);
-    println!(
-        "\nD7 verdict: fitting is worth {:+.4} AUC on held-out work.",
-        (st_ - sf) / n
-    );
-
+    let root = std::env::temp_dir().join(format!("voice_analyzer-validate-{}", std::process::id()));
+    // Trained on the longer work; tested on passages of everyone's next one.
+    let tests: Vec<BTreeMap<&String, Vec<String>>> = LENGTHS
+        .iter()
+        .map(|length| {
+            let cut = |w: &Vec<String>| sample(pieces(&w[1], *length), TESTS_PER_LENGTH);
+            works.iter().map(|(author, w)| (author, cut(w))).collect()
+        })
+        .collect();
+    let rows: Vec<(&String, Vec<[f64; 3]>)> = std::thread::scope(|scope| {
+        let running: Vec<_> = works
+            .iter()
+            .map(|(author, w)| {
+                let (root, bg, tests) = (&root, &bg, &tests);
+                scope.spawn(move || {
+                    let docs = sample(pieces(&w[0], DOC_WORDS), TRAINING_DOCS);
+                    let (p, cal) = train(root, author, &docs, bg);
+                    let at_length = |t: &BTreeMap<&String, Vec<String>>| {
+                        let others = t.iter().filter(|(a, _)| **a != author);
+                        let others: Vec<&String> = others.flat_map(|(_, xs)| xs).collect();
+                        measure(&p, &cal, bg, &t[author], &others)
+                    };
+                    (author, tests.iter().map(at_length).collect())
+                })
+            })
+            .collect();
+        running.into_iter().map(|t| t.join().expect("author")).collect()
+    });
     let _ = std::fs::remove_dir_all(&root);
+
+    println!("\nAUC / own text passing / others' text passing, on unseen books");
+    print!("{:<10}", "words");
+    LENGTHS.iter().for_each(|l| print!("{l:>18}"));
+    println!();
+    let line = |name: &str, figures: &[[f64; 3]]| {
+        print!("{name:<10}");
+        figures.iter().for_each(|f| print!("   {:.3}/{:.2}/{:.2}", f[0], f[1], f[2]));
+        println!();
+    };
+    rows.iter().for_each(|(author, figures)| line(author, figures));
+    let mean: Vec<[f64; 3]> = (0..LENGTHS.len())
+        .map(|l| {
+            std::array::from_fn(|k| {
+                rows.iter().map(|(_, f)| f[l][k]).sum::<f64>() / rows.len().max(1) as f64
+            })
+        })
+        .collect();
+    line("MEAN", &mean);
+
+    let mut ok = !rows.is_empty();
+    for ((length, f), (auc, own, others)) in LENGTHS.iter().zip(&mean).zip(FLOORS) {
+        let inside = f[0] >= auc && f[1] >= own && f[2] <= others;
+        if bg.is_bootstrap && !inside {
+            println!("{length} words is outside its floor: AUC {auc}, own {own}, others {others}");
+            ok = false;
+        }
+    }
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }

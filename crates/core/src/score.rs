@@ -1,7 +1,4 @@
-//! Scorers A and B (§8.1, §8.2). Raw distances only — the calibrated 0–100
-//! posterior needs the leave-one-out and impostor distributions, which land in
-//! M4. Emitting a number on a 0–100 scale before then would be exactly the
-//! fabricated confidence D11 exists to prevent.
+//! The three scorers (§8.1-8.3), and scoring a draft with them.
 
 use crate::background::Background;
 use crate::doc::Doc;
@@ -9,51 +6,14 @@ use crate::features::{self, Family};
 use crate::profile::Stats;
 use crate::rng::SplitMix64;
 use crate::tagger::Tagger;
+use rayon::prelude::*;
 use serde::Serialize;
 
 /// Family weights for the aggregate deviation (§8.2).
 ///
-/// Fixed for all profiles under D7; M7 measures whether fitting them per person
-/// earns its complexity. The ordering reflects what carries voice: rhythm is
+/// Fixed for all profiles. The ordering reflects what carries voice: rhythm is
 /// the most perceptible dimension and the one uncalibrated prose gets wrong
 /// first, function words the most reliable under a change of topic.
-/// Canonical family order for the fitted-weight vector (D7). Fixed: the array
-/// is stored in `calibration.json` and reordering it would silently reinterpret
-/// every stored weight.
-pub const FAMILY_ORDER: [Family; 9] = [
-    Family::Rhythm,
-    Family::FunctionWords,
-    Family::Punctuation,
-    Family::CharGrams,
-    Family::Syntax,
-    Family::Discourse,
-    Family::PosGrams,
-    Family::Lexical,
-    Family::Structure,
-];
-
-pub fn default_family_weights() -> [f64; 9] {
-    let mut w = [0.0f64; 9];
-    for (i, f) in FAMILY_ORDER.iter().enumerate() {
-        w[i] = family_weight(*f);
-    }
-    w
-}
-
-/// Per-family deviations in `FAMILY_ORDER`, for weight fitting.
-pub fn family_vector(d: &Distances) -> Vec<f64> {
-    FAMILY_ORDER
-        .iter()
-        .map(|f| {
-            d.families
-                .iter()
-                .find(|x| x.family == f.as_str())
-                .map(|x| x.deviation)
-                .unwrap_or(0.0)
-        })
-        .collect()
-}
-
 pub fn family_weight(f: Family) -> f64 {
     match f {
         Family::Rhythm => 0.18,
@@ -161,28 +121,6 @@ pub fn distances(
     words: u64,
     top_n: usize,
 ) -> Distances {
-    distances_weighted(candidate, stats, bg, words, top_n, None)
-}
-
-/// `weights` overrides the fixed family weights with a per-profile fit (D7).
-pub fn distances_weighted(
-    candidate: &[f32],
-    stats: &Stats,
-    bg: &Background,
-    words: u64,
-    top_n: usize,
-    weights: Option<&[f64; 9]>,
-) -> Distances {
-    let weight_of = |f: Family| -> f64 {
-        match weights {
-            Some(w) => FAMILY_ORDER
-                .iter()
-                .position(|x| *x == f)
-                .and_then(|i| w.get(i).copied())
-                .unwrap_or_else(|| family_weight(f)),
-            None => family_weight(f),
-        }
-    };
     let (delta, delta_cosine) = burrows_delta(candidate, stats, bg);
 
     let mut per_family: std::collections::BTreeMap<&'static str, (f64, usize, f64)> =
@@ -195,24 +133,17 @@ pub fn distances_weighted(
         };
         let (mean, sd) = (*mean, *sd);
         let x = candidate.get(i).copied().unwrap_or(0.0) as f64;
-        // Floor the denominator against how much this feature varies *among
-        // writers generally*, not just how much this author varies.
-        //
-        // An author who never once uses the passive voice has mean 0 and sd 0 on
-        // that feature. Dividing by their own spread then divides by epsilon,
-        // and a perfectly ordinary passive rate reports as tens of millions of
-        // sigmas -- a meaningless number that also crowds every real finding out
-        // of the deviation table. The background sd is the natural scale: it
-        // says how surprising this rate is for anyone, which is exactly the
-        // question when the author's own evidence is a flat zero.
-        let bg_sd = bg.stats.sd.get(i).copied().unwrap_or(0.0) as f64;
-        let floor = (0.25 * bg_sd).max(mean.abs() * 0.02).max(1e-6);
-        let denom = sd.max(floor);
+        // The author's own spread, plus a quarter of the spread between writers.
+        // The first is measured inside the works in the corpus, so it misses how
+        // much an author shifts from one work to the next, and it is zero for
+        // anything they have never done.
+        let bg_sd = bg.floored_sd()[i] as f64;
+        let denom = sd.hypot(0.25 * bg_sd).max(mean.abs() * 0.02).max(1e-6);
         let t = (x - mean) / denom;
 
         let e = per_family
             .entry(col.family.as_str())
-            .or_insert((0.0, 0, weight_of(col.family)));
+            .or_insert((0.0, 0, family_weight(col.family)));
         e.0 += t.abs().min(CLAMP);
         e.1 += 1;
 
@@ -295,24 +226,24 @@ pub fn z_vector(v: &[f32], bg: &Background) -> Vec<f32> {
         .collect()
 }
 
-fn cosine_on(a: &[f32], b: &[f32], subset: &[usize]) -> f64 {
-    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
-    for &i in subset {
-        let x = a.get(i).copied().unwrap_or(0.0) as f64;
-        let y = b.get(i).copied().unwrap_or(0.0) as f64;
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
-    }
-    if na <= 0.0 || nb <= 0.0 {
-        return 0.0;
-    }
-    dot / (na.sqrt() * nb.sqrt())
+/// The author's average document as a background z-vector.
+pub fn mean_z(stats: &Stats, bg: &Background) -> Vec<f32> {
+    let mean: Vec<f32> = stats.mean.iter().map(|m| *m as f32).collect();
+    z_vector(&mean, bg)
 }
 
 pub const IMPOSTOR_ROUNDS: usize = 250;
 pub const IMPOSTORS_PER_ROUND: usize = 25;
 const SUBSET_FRACTION: f64 = 0.4;
+
+struct Round {
+    columns: Vec<usize>,
+    /// The document each drawn impostor came from.
+    sources: Vec<u32>,
+    /// The drawn impostors on `columns`, scaled to unit length and stored column
+    /// by column.
+    impostors: Vec<f32>,
+}
 
 /// Scorer C (§8.3): the fraction of rounds in which the candidate is closer to
 /// the author than to every one of a random handful of other writers.
@@ -322,39 +253,91 @@ const SUBSET_FRACTION: f64 = 0.4;
 /// against. It also answers a more useful question than an abstract distance —
 /// "is this more like them than like 25 random other people?" — and produces a
 /// number already on 0..1.
-pub fn impostor_score(
-    cand_z: &[f32],
-    author_z: &[f32],
-    impostors_z: &[f32],
-    n_impostors: usize,
-    cols: usize,
-    seed: u64,
-) -> f64 {
-    if n_impostors == 0 {
-        return 0.5;
-    }
-    let mut rng = SplitMix64::new(seed);
-    let k = ((cols as f64) * SUBSET_FRACTION) as usize;
-    let mut subset = Vec::with_capacity(k);
-    let mut picks = Vec::with_capacity(IMPOSTORS_PER_ROUND.min(n_impostors));
-    let mut wins = 0usize;
+pub struct Rounds(Vec<Round>);
 
-    for _ in 0..IMPOSTOR_ROUNDS {
-        rng.sample(cols, &mut subset);
-        rng.sample(n_impostors, &mut picks);
-        let mine = cosine_on(cand_z, author_z, &subset);
-        let best_other = picks
-            .iter()
-            .map(|&j| {
-                let row = &impostors_z[j * cols..(j + 1) * cols];
-                cosine_on(cand_z, row, &subset)
-            })
-            .fold(f64::NEG_INFINITY, f64::max);
-        if mine > best_other {
-            wins += 1;
+impl Rounds {
+    /// Draws every round for a seed. The draws do not depend on the text being
+    /// scored, so two texts scored with one `Rounds` face the same test.
+    pub fn new(bg: &Background, seed: u64) -> Rounds {
+        let rows = bg.impostors.rows();
+        if rows == 0 {
+            return Rounds(Vec::new());
         }
+        let pool: Vec<Vec<f32>> = (0..rows)
+            .filter_map(|r| bg.impostors.row(r))
+            .map(|v| z_vector(v, bg))
+            .collect();
+        let cols = features::N_FEATURES;
+        let mut rng = SplitMix64::new(seed);
+        let draws: Vec<(Vec<usize>, Vec<usize>)> = (0..IMPOSTOR_ROUNDS)
+            .map(|_| {
+                let mut columns = Vec::with_capacity((cols as f64 * SUBSET_FRACTION) as usize);
+                let mut picks = Vec::with_capacity(IMPOSTORS_PER_ROUND);
+                rng.sample(cols, &mut columns);
+                rng.sample(rows, &mut picks);
+                (columns, picks)
+            })
+            .collect();
+        let gather = |(columns, picks): (Vec<usize>, Vec<usize>)| {
+            let norms: Vec<f32> = picks.iter().map(|r| norm_on(&pool[*r], &columns)).collect();
+            let impostors = columns
+                .iter()
+                .flat_map(|c| picks.iter().zip(&norms).map(|(r, n)| pool[*r][*c] / n))
+                .collect();
+            Round {
+                sources: picks.iter().map(|r| bg.source(*r)).collect(),
+                impostors,
+                columns,
+            }
+        };
+        Rounds(draws.into_par_iter().map(gather).collect())
     }
-    wins as f64 / IMPOSTOR_ROUNDS as f64
+
+    /// `source` names the background document the candidate was cut from, if
+    /// any: that document and its copies do not compete.
+    pub fn wins(&self, candidate_z: &[f32], author_z: &[f32], source: Option<u32>) -> f64 {
+        if self.0.is_empty() {
+            return 0.5;
+        }
+        let won = |r: &&Round| {
+            let mut mine = 0.0f32;
+            let mut theirs = vec![0.0f32; r.sources.len()];
+            for (c, row) in r.columns.iter().zip(r.impostors.chunks_exact(theirs.len())) {
+                let x = candidate_z[*c];
+                mine += x * author_z[*c];
+                for (t, y) in theirs.iter_mut().zip(row) {
+                    *t += x * y;
+                }
+            }
+            // The candidate's own length scales every similarity alike.
+            mine /= norm_on(author_z, &r.columns);
+            let mut rivals = theirs.iter().zip(&r.sources);
+            rivals.all(|(t, s)| mine > *t || Some(*s) == source)
+        };
+        self.0.iter().filter(won).count() as f64 / self.0.len() as f64
+    }
+}
+
+fn norm_on(v: &[f32], columns: &[usize]) -> f32 {
+    columns.iter().map(|c| v[*c] * v[*c]).sum::<f32>().sqrt().max(1e-12)
+}
+
+/// All three scorers on one vector. `stats` drives the deviation and `author_z`
+/// the impostor rounds.
+pub fn measure(
+    v: &[f32],
+    stats: &Stats,
+    author_z: &[f32],
+    bg: &Background,
+    rounds: &Rounds,
+    source: Option<u32>,
+) -> Raw {
+    let d = distances(v, stats, bg, 0, 0);
+    Raw {
+        delta_cosine: d.delta_cosine,
+        deviation: d.deviation,
+        impostor: rounds.wins(&z_vector(v, bg), author_z, source),
+    }
 }
 
 #[cfg(test)]
@@ -378,6 +361,69 @@ mod tests {
         .map(|f| family_weight(*f))
         .sum();
         assert!((total - 1.0).abs() < 1e-9, "weights sum to {total}");
+    }
+
+    /// 400 random writers, the last of whom also appears as row 10.
+    fn crowd() -> Background {
+        let cols = features::N_FEATURES;
+        let mut r = SplitMix64::new(5);
+        let mut pool = crate::store::vectors::Vectors::new(0, cols);
+        for _ in 0..400 {
+            let row: Vec<f32> = (0..cols).map(|_| r.below(200) as f32 / 100.0 - 1.0).collect();
+            pool.push(&row);
+        }
+        let last = pool.row(399).unwrap().to_vec();
+        pool.set(10, &last);
+        let mut stats = crate::background::build("test", 0, 0, &pool);
+        stats.sources = (0..400).map(|i| if i == 399 { 10 } else { i }).collect();
+        Background::new(
+            stats,
+            pool,
+            crate::background::Windows::empty(),
+            Default::default(),
+            false,
+        )
+    }
+
+    #[test]
+    fn a_background_text_competes_with_everyone_but_itself_and_its_copies() {
+        let bg = crowd();
+        let rounds = Rounds::new(&bg, 1);
+        let text = z_vector(bg.impostors.row(399).unwrap(), &bg);
+        let stranger = z_vector(bg.impostors.row(200).unwrap(), &bg);
+        // An author much like this text, though not as like it as itself.
+        let author: Vec<f32> = text.iter().zip(&stranger).map(|(a, b)| a + 0.2 * b).collect();
+        assert!(rounds.wins(&text, &author, None) < 1.0, "its own rows were never drawn");
+        assert!(rounds.wins(&text, &author, Some(399)) < 1.0, "the copy was let off too");
+        assert_eq!(rounds.wins(&text, &author, Some(10)), 1.0);
+    }
+
+    #[test]
+    fn every_background_document_can_be_drawn() {
+        let drawn: std::collections::BTreeSet<u32> =
+            Rounds::new(&crowd(), 1).0.into_iter().flat_map(|r| r.sources).collect();
+        assert_eq!(drawn.len(), 399);
+    }
+
+    #[test]
+    fn an_empty_background_decides_nothing() {
+        let empty = crate::store::vectors::Vectors::new(0, features::N_FEATURES);
+        let mut bg = crowd();
+        bg.impostors = empty;
+        assert_eq!(Rounds::new(&bg, 1).wins(&[], &[], None), 0.5);
+    }
+
+    #[test]
+    fn no_column_counts_for_more_than_three_background_sigmas() {
+        let mut bg = crowd();
+        let heading = features::index_of("heading_per_1k").unwrap();
+        let thence = features::index_of("fw:thence").unwrap();
+        let the = features::index_of("fw:the").unwrap();
+        bg.stats.sd[heading] = 0.0;
+        bg.stats.sd[thence] = 1e-6;
+        assert_eq!(bg.z(heading, 50.0), 3.0);
+        assert!(bg.z(thence, bg.stats.mean[thence] + 0.1).abs() < 0.5);
+        assert_eq!(bg.floored_sd()[the], bg.stats.sd[the].max(bg.floored_sd()[thence]));
     }
 }
 
@@ -430,9 +476,10 @@ pub struct Scored {
     pub verify: Option<Verify>,
 }
 
-/// D9's replacement for secrecy: rescore with a fresh seed and a different
-/// impostor draw. A match that survives resampling is real; one that collapses
-/// was fitted to one particular sampling of the metric.
+/// D9's replacement for secrecy: rescore with fresh seeds and different impostor
+/// draws. A match that survives resampling is real; one that collapses was
+/// fitted to one particular sampling of the metric. `seed`, `score` and `gap`
+/// describe the draw that speaks hardest against the first score.
 #[derive(Debug, Clone, Serialize)]
 pub struct Verify {
     pub measure: &'static str,
@@ -511,64 +558,41 @@ pub fn score_document(
     // `next_actions` picks one deviation per family, so a shallow pool lets a
     // low-weight family win a slot simply because nothing else was in scope.
     const ADVICE_POOL: usize = 60;
-    let fitted = cal.and_then(|c| c.family_weights);
-    let d = distances_weighted(
-        &v,
-        stats,
-        bg,
-        doc.word_count,
-        top_n.max(ADVICE_POOL),
-        fitted.as_ref(),
-    );
-
-    let cols = features::N_FEATURES;
-    let pool_rows = bg.impostors.rows();
-    let mut pool = Vec::with_capacity(pool_rows * cols);
-    for r in 0..pool_rows {
-        if let Some(row) = bg.impostors.row(r) {
-            pool.extend(z_vector(row, bg));
-        }
-    }
-    let author_z = z_vector(
-        &stats.mean.iter().map(|m| *m as f32).collect::<Vec<f32>>(),
-        bg,
-    );
-    let cand_z = z_vector(&v, bg);
-    let imp = impostor_score(&cand_z, &author_z, &pool, pool_rows, cols, seed);
-
+    let words = doc.word_count;
+    let stats_at = |words: u64| match cal {
+        Some(c) => c.stats_at(words, stats),
+        None => stats.clone(),
+    };
+    let mut d = distances(&v, &stats_at(words), bg, words, top_n.max(ADVICE_POOL));
+    let author_z = mean_z(stats, bg);
+    let rounds = Rounds::new(bg, seed);
     let raw = Raw {
         delta_cosine: d.delta_cosine,
         deviation: d.deviation,
-        impostor: imp,
+        impostor: rounds.wins(&z_vector(&v, bg), &author_z, None),
     };
+    let style_score = cal.and_then(|c| c.score(&raw, words));
+    let mut score = style_score;
 
     let mut chunks = Vec::new();
-    let mut chunk_scores = Vec::new();
-    if let Some(c) = cal.filter(|c| c.usable) {
+    if let Some(c) = cal.filter(|_| style_score.is_some()) {
         // Shrink the window on short documents. At the default 400 words a
         // 500-word draft yields two passages, which is below what the bootstrap
         // interval needs -- so the confidence band, the thing that matters most
         // on short input, would be missing exactly when input is short.
-        let effective = if doc.word_count < (chunk_words as u64) * 3 {
-            ((doc.word_count / 4).max(80)) as usize
+        let effective = if words < (chunk_words as u64) * 3 {
+            ((words / 4).max(80)) as usize
         } else {
             chunk_words
         };
-        let mut word_cursor = 0u64;
         for (a, b) in doc.windows(effective) {
             let w = doc.window(a, b);
             if w.word_count == 0 {
                 continue;
             }
-            let wv = features::extract(&w, tagger);
-            let wd = distances_weighted(&wv, stats, bg, w.word_count, 0, fitted.as_ref());
-            let wz = z_vector(&wv, bg);
-            let wimp = impostor_score(&wz, &author_z, &pool, pool_rows, cols, seed ^ a as u64);
-            let s = c.score(&Raw {
-                delta_cosine: wd.delta_cosine,
-                deviation: wd.deviation,
-                impostor: wimp,
-            });
+            let wv = Doc::window_vector(&w, &v, tagger);
+            let raw = measure(&wv, &stats_at(w.word_count), &author_z, bg, &rounds, None);
+            let start_word = doc.sentences[..a].iter().map(|s| s.words as u64).sum();
             let excerpt: String = w
                 .sentences
                 .first()
@@ -577,20 +601,16 @@ pub fn score_document(
                 .chars()
                 .take(90)
                 .collect();
-            chunks.push(ChunkScore {
-                start_word: word_cursor,
-                end_word: word_cursor + w.word_count,
+            chunks.extend(c.score(&raw, w.word_count).map(|score| ChunkScore {
+                start_word,
+                end_word: start_word + w.word_count,
                 words: w.word_count,
-                score: s,
+                score,
                 excerpt,
-            });
-            chunk_scores.push(s);
-            word_cursor += w.word_count / 2;
+            }));
         }
     }
-
-    let style_score = cal.filter(|c| c.usable).map(|c| c.score(&raw));
-    let mut score = style_score;
+    let chunk_scores: Vec<u8> = chunks.iter().map(|c| c.score).collect();
 
     // §10.3: reproducing the author's sentences moves every metric at once, so a
     // high verbatim overlap caps the score rather than merely deducting from it.
@@ -604,24 +624,26 @@ pub fn score_document(
     }
     let phrases = guards.map(|g| crate::idiolect::compare(&doc, g.idiolect, bg));
     let confidence = cal
-        .map(|c| confidence_label(doc.word_count, c, chunks.len()))
+        .map(|c| confidence_label(words, c, chunks.len()))
         .unwrap_or("low");
     let passage_mean_ci95 = bootstrap_ci(&chunk_scores, seed ^ 0xC1C1);
     let ci95 = None; // legacy field: never label a passage interval as document uncertainty
-    let thr = threshold.or_else(|| cal.filter(|c| c.usable).map(|c| c.recommended_threshold));
+    let pass_mark = cal.and_then(|c| c.pass_mark(words));
+    let thr = threshold.or(pass_mark);
     let passed = match (score, thr) {
         (Some(s), Some(t)) => Some(s >= t),
         _ => None,
     };
     // The candidate looks like the author, but also like everyone else.
-    let generic_prose = matches!((score, cal), (Some(s), Some(c))
-        if c.usable && s >= c.recommended_threshold && s <= c.score_at_far5);
+    let generic_prose = match (score, pass_mark, cal.and_then(|c| c.far5(words))) {
+        (Some(s), Some(pass), Some(far5)) => s >= pass && s <= far5,
+        _ => false,
+    };
 
-    let mut d = d;
     for dev in d.top_deviations.iter_mut() {
-        dev.fix = Some(crate::advice::fix_for(dev, doc.word_count));
+        dev.fix = Some(crate::advice::fix_for(dev, words));
     }
-    let next_actions = crate::advice::next_actions(&d.top_deviations, doc.word_count, 5);
+    let next_actions = crate::advice::next_actions(&d.top_deviations, words, 5);
     let loop_advice = advice_for_loop(&d, cal, score, thr);
     d.top_deviations.truncate(top_n);
 
@@ -639,7 +661,7 @@ pub fn score_document(
             delta: d.delta,
             delta_cosine: d.delta_cosine,
             deviation: d.deviation,
-            impostor: imp,
+            impostor: raw.impostor,
         },
         distances: d,
         chunks,
@@ -662,11 +684,34 @@ pub struct Guards<'a> {
     pub self_overlap_p95: f64,
 }
 
-/// Scores once, then rescores with a different seed and reports whether the
-/// result survived (D9).
+const VERIFY_SEEDS: u64 = 5;
+/// A draw this close to the first score agrees with it even across the pass mark.
+const VERIFY_TOLERANCE: u8 = 3;
+
+/// Whether redrawn scores support the first one, and the index of the draw that
+/// speaks hardest against it: the lowest when the first score passes, the
+/// highest when it fails.
+fn verdict(first: u8, draws: &[u8], pass: u8) -> (&'static str, usize) {
+    let passes = first >= pass;
+    let against = draws
+        .iter()
+        .filter(|d| (**d >= pass) != passes && d.abs_diff(first) > VERIFY_TOLERANCE)
+        .count();
+    let distance = |d: u8| if passes { d } else { u8::MAX - d };
+    let worst = (0..draws.len()).min_by_key(|i| distance(draws[*i])).unwrap_or(0);
+    let word = match against {
+        0 => "holds",
+        n if n > 1 && passes => "overfit",
+        _ => "soft",
+    };
+    (word, worst)
+}
+
+/// Scores once, then rescores under other seeds and reports whether the result
+/// survived (D9).
 ///
-/// The second pass draws different feature subsets and different impostors. If a
-/// score holds across both, the match is a property of the writing. If it
+/// Each extra seed draws different feature subsets and different impostors. If a
+/// score holds across them, the match is a property of the writing. If it
 /// collapses, the draft was fitted to one particular sampling of the metric --
 /// which is the failure this tool has to catch, because the agent doing the
 /// fitting is working on the user's behalf and will not report it.
@@ -697,44 +742,36 @@ pub fn score_and_verify(
         seed,
         guards,
     );
-    let alt_seed = seed ^ 0x5EED_5EED_5EED_5EED;
-    let second = score_document(
-        text,
-        opts,
-        stats,
-        bg,
-        cal,
-        tagger,
-        0,
-        chunk_words,
-        threshold,
-        alt_seed,
-        guards,
-    );
-
-    if let (Some(a), Some(b)) = (first.style_score, second.style_score) {
-        // Tolerance scales with how much this profile's own documents move
-        // between draws, with a floor for the sampling noise in Scorer C itself.
-        let spread = cal.map(|c| c.genuine_sd * 100.0).unwrap_or(0.0);
-        let tolerance = (2.0 * spread).max(3.0).round().min(100.0) as u8;
-        let gap = b as i32 - a as i32;
-        let verdict = if gap >= -(tolerance as i32) {
-            "holds"
-        } else if gap >= -2 * (tolerance as i32) {
-            "soft"
-        } else {
-            "overfit"
-        };
-        first.verify = Some(Verify {
-            measure: "uncapped_style_score",
-            threshold_holds: first.threshold.is_some_and(|t| a >= t && b >= t),
-            seed: alt_seed,
-            score: b,
-            gap,
-            tolerance,
-            verdict,
-        });
-    }
+    let (Some(c), Some(a), Some(pass)) = (cal, first.style_score, first.threshold) else {
+        return first;
+    };
+    let doc = Doc::from_raw(text, opts, tagger);
+    let candidate_z = z_vector(&features::extract(&doc, tagger), bg);
+    let author_z = mean_z(stats, bg);
+    let seeds: Vec<u64> = (1..=VERIFY_SEEDS)
+        .map(|k| seed ^ 0x5EED_5EED_5EED_5EED_u64.wrapping_mul(k))
+        .collect();
+    let draws: Vec<u8> = seeds
+        .iter()
+        .filter_map(|s| {
+            let raw = Raw {
+                delta_cosine: first.raw.delta_cosine,
+                deviation: first.raw.deviation,
+                impostor: Rounds::new(bg, *s).wins(&candidate_z, &author_z, None),
+            };
+            c.score(&raw, doc.word_count)
+        })
+        .collect();
+    let (verdict, worst) = verdict(a, &draws, pass);
+    first.verify = Some(Verify {
+        measure: "uncapped_style_score",
+        threshold_holds: a >= pass && draws.iter().all(|d| *d >= pass),
+        seed: seeds[worst],
+        score: draws[worst],
+        gap: draws[worst] as i32 - a as i32,
+        tolerance: VERIFY_TOLERANCE,
+        verdict,
+    });
     first
 }
 
@@ -745,7 +782,11 @@ fn advice_for_loop(
     score: Option<u8>,
     threshold: Option<u8>,
 ) -> String {
-    let Some(c) = cal.filter(|c| c.usable) else {
+    let own = |value: fn(&crate::calibrate::LengthFit) -> f64| {
+        cal.filter(|c| c.usable).and_then(|c| c.at(d.words, value))
+    };
+    let (Some(own_mean), Some(own_p90)) = (own(|f| f.deviation_mean), own(|f| f.deviation_p90))
+    else {
         return "No calibration yet: treat the deviations as directional only.".into();
     };
     if let (Some(s), Some(t)) = (score, threshold) {
@@ -773,15 +814,15 @@ fn advice_for_loop(
             );
         }
     }
-    if d.deviation <= c.genuine_deviation_p90 {
+    if d.deviation <= own_p90 {
         return format!(
-            "The remaining gap ({:.2}) is inside the range the author's own documents show \
-             against their own profile (90th percentile {:.2}). Further editing is chasing \
-             noise -- stop here.",
-            d.deviation, c.genuine_deviation_p90
+            "The remaining gap ({:.2}) is inside the range the author's own passages of this \
+             length show against their own profile (90th percentile {:.2}). Further editing \
+             is chasing noise -- stop here.",
+            d.deviation, own_p90
         );
     }
-    let ratio = d.deviation / c.genuine_deviation_mean.max(1e-9);
+    let ratio = d.deviation / own_mean.max(1e-9);
     if ratio > 3.0 {
         "Still far out. Fix the largest deviations by family before touching individual \
          features -- rhythm and function words first."
@@ -815,6 +856,34 @@ pub fn discrimination(
             "clear"
         },
     ))
+}
+
+#[cfg(test)]
+mod verify_tests {
+    use super::verdict;
+
+    #[test]
+    fn holds_while_every_draw_agrees_or_barely_moves() {
+        assert_eq!(verdict(70, &[65, 90, 61], 60), ("holds", 2));
+        assert_eq!(verdict(61, &[58, 70], 60), ("holds", 0), "3 points is sampling noise");
+        assert_eq!(verdict(40, &[20, 55], 60), ("holds", 1), "still failing");
+    }
+
+    #[test]
+    fn one_draw_across_the_pass_mark_is_soft() {
+        assert_eq!(verdict(70, &[65, 50, 72], 60), ("soft", 1));
+    }
+
+    /// Nothing was fitted to the metric when the other draws like the draft better.
+    #[test]
+    fn a_failing_draft_is_at_worst_soft() {
+        assert_eq!(verdict(50, &[65, 40, 66], 60), ("soft", 2));
+    }
+
+    #[test]
+    fn two_draws_across_the_pass_mark_is_overfit() {
+        assert_eq!(verdict(70, &[50, 45, 72], 60), ("overfit", 1));
+    }
 }
 
 #[cfg(test)]
