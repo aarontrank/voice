@@ -237,30 +237,49 @@ pub fn ingest(
         )?
     };
 
-    for path in &files {
-        ingest_one(store, &mut vectors, tagger, path, opts, &mut report)?;
-    }
+    let before = vectors.rows();
+    let result = files
+        .iter()
+        .try_for_each(|path| ingest_one(store, &mut vectors, tagger, path, opts, &mut report));
 
-    if !opts.dry_run && (!report.added.is_empty() || !report.too_short.is_empty()) {
+    // Also when a file failed: the ones before it are already in the manifest.
+    if !opts.dry_run && (vectors.rows() > before || !report.too_short.is_empty()) {
         vectors.save(&store.vectors_path())?;
     }
-    Ok(report)
+    result.map(|()| report)
 }
 
-/// The date window the profile was last rebuilt with. Every later rebuild
-/// passes it on, so it holds until `--rebuild` changes it.
+/// Remembers the date window that `stored_window` gives every later rebuild.
+pub fn set_window(store: &ProfileStore, f: &Filter) -> Result<()> {
+    let window = serde_json::to_string(&(&f.since, &f.until))?;
+    store.manifest.set_meta("date_window", &window)
+}
+
+/// The profile's date window, for a writer to rebuild with. It is kept in the
+/// manifest because a crash can cut profile.json short; a profile from before
+/// that has it copied over here.
 pub fn stored_window(store: &ProfileStore) -> Result<Filter> {
+    if let Some(window) = store.manifest.meta("date_window")? {
+        let (since, until) = serde_json::from_str(&window)?;
+        return Ok(Filter {
+            since,
+            until,
+            ..Default::default()
+        });
+    }
     let p = crate::profile::load(store).map_err(|e| {
         Error::Corrupt(format!(
             "{}: {e}; its date window is unknown, so rebuild with --all-dates, --since or --until",
             store.profile_path().display()
         ))
     })?;
-    Ok(p.map_or_else(Filter::default, |p| Filter {
+    let window = p.map_or_else(Filter::default, |p| Filter {
         since: p.since,
         until: p.until,
         ..Default::default()
-    }))
+    });
+    set_window(store, &window)?;
+    Ok(window)
 }
 
 /// Re-extracts features for every archived document (§4: the archive is the

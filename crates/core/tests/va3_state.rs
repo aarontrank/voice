@@ -117,6 +117,34 @@ fn a_half_written_original_is_replaced_when_the_file_is_ingested_again() {
     assert_eq!(ps.read_raw(&d.sha, &d.ext).unwrap(), whole);
 }
 
+#[cfg(unix)]
+#[test]
+fn an_ingest_that_fails_part_way_keeps_the_vectors_it_made() {
+    use std::os::unix::fs::PermissionsExt;
+    let (t, st) = temp("partway");
+    let ps = st.create_profile("p").unwrap();
+    let dir = t.0.join("in");
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in ["a.md", "b.md"] {
+        std::fs::write(dir.join(f), format!("The {f} file says a plain thing. ").repeat(40)).unwrap();
+    }
+    std::fs::set_permissions(dir.join("b.md"), PermissionsExt::from_mode(0o000)).unwrap();
+    let opts = ingest::IngestOptions::default();
+    assert!(ingest::ingest(&ps, &tagger::embedded(), &[dir], &opts).is_err());
+    assert_eq!(doc(&ps, "a").row, 0);
+    let saved = std::fs::read(ps.vectors_path()).unwrap();
+    assert_eq!(saved[20..24], 1u32.to_le_bytes());
+}
+
+#[test]
+fn an_older_profile_that_cannot_be_read_does_not_silently_lose_its_window() {
+    let (_t, st) = temp("window");
+    let ps = st.create_profile("p").unwrap();
+    std::fs::write(ps.profile_path(), "{").unwrap();
+    let e = ingest::stored_window(&ps).err().unwrap().to_string();
+    assert!(e.contains("--all-dates"), "{e}");
+}
+
 /// A live profile `p` holding `old`, and a bundle holding `new`.
 fn replaceable(label: &str) -> (Temp, Store, PathBuf) {
     let (t, st) = temp(label);

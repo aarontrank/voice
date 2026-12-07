@@ -229,15 +229,13 @@ fn a_rebuilt_date_window_outlives_ingest_forget_batch_and_rebuild() {
 }
 
 #[test]
-fn an_unreadable_profile_does_not_silently_lose_its_window() {
+fn the_window_survives_a_profile_file_cut_short_by_a_crash() {
     let t = Temp::new("lostwindow");
     dated(&t, "w");
+    t.ok(&["-p", "w", "--rebuild", "--since", "2020-01-01"]);
     std::fs::write(t.store().join("profiles/w/profile.json"), "{").unwrap();
-    let o = t.run(&["-p", "w", "--rebuild"]);
-    assert_eq!(code(&o), 1);
-    assert!(err(&o).contains("--all-dates"), "{}", err(&o));
-    t.ok(&["-p", "w", "--rebuild", "--all-dates"]);
-    assert_eq!(t.docs_in_profile("w"), 4);
+    t.ok(&["-p", "w", "--rebuild"]);
+    assert_eq!(t.docs_in_profile("w"), 2);
 }
 
 #[test]
@@ -336,8 +334,9 @@ fn stats_and_explain_follow_the_register_and_stay_small() {
     assert_eq!(story["profile"]["doc_count"], 10);
     assert_eq!(story["register_used"], "story");
     assert_ne!(whole["profile"]["features"], story["profile"]["features"]);
-    assert_ne!(whole["calibration"]["n_genuine"], Value::Null);
-    assert_ne!(whole["calibration"]["seed"], story["calibration"]["seed"]);
+    assert_eq!(whole["calibration"]["usable"], true);
+    assert_eq!(story["calibration"]["usable"], true);
+    assert_ne!(whole["calibration"], story["calibration"]);
 
     let letter = t.json(&["-p", "a", "--stats", "--json", "--tag", "letter"]);
     assert_eq!(letter["profile"]["doc_count"], 5);
@@ -361,6 +360,16 @@ fn stats_and_explain_follow_the_register_and_stay_small() {
     assert!(small.contains("sent_len_mean") && !small.contains("\"fw:"));
     let full = t.ok(&["-p", "a", "--stats", "--json", "--tag", "whole", "--full"]);
     assert!(full.contains("\"fw:the\""));
+
+    // No story is in this window, so the stored default names nothing.
+    t.ok(&["-p", "a", "--rebuild", "--since", "2020-01-01"]);
+    let o = t.run(&["-p", "a", "--stats", "--json"]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(err(&o).contains("--default-register"), "{}", err(&o));
+    let draft = t.file("draft.md", prose(40, 300));
+    let o = t.run(&["-p", "a", "-a", &draft]);
+    assert_eq!(code(&o), 1, "a score must not quietly change what it compares with");
+    assert!(err(&o).contains("--default-register"), "{}", err(&o));
 }
 
 #[test]
@@ -472,6 +481,14 @@ fn taking_over_from_a_crashed_writer_repairs_what_it_left() {
     t.ok(&["-p", "w", "--batch", &m, "--quiet"]);
     assert_eq!(rows(&t), 7, "a batch");
     t.ok(&["-p", "w", "--stats"]);
+
+    let f = interrupt_an_ingest(&t, 24);
+    assert_eq!(code(&t.run(&["--create", "w"])), 1, "already exists");
+    assert_eq!(rows(&t), 7, "a command that fails repairs nothing");
+    t.ok(&["-p", "w", "-i", &f, "--quiet"]);
+    assert_eq!(rows(&t), 8, "so the next one still does");
+    let said = t.run(&["-p", "w", "-i", &f, "--quiet"]);
+    assert!(!err(&said).contains("from its archive"), "{}", err(&said));
 }
 
 #[test]

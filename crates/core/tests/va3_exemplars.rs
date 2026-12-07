@@ -47,11 +47,16 @@ impl Corpus {
     }
 }
 
-const PLAIN: &str = "We walked home slowly and said very little about the day. ";
-
-/// `n` plain sentences of 11 words.
+/// `n` plain sentences of 11 words, never the same one twice.
 fn plain(n: usize) -> String {
-    PLAIN.repeat(n).trim().to_string()
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let name = |k: usize| [k / 676, k / 26 % 26, k % 26].map(|i| (b'a' + i as u8) as char);
+    let sentence = |k| {
+        format!("We walked home with x{} and said very little that night.", String::from_iter(name(k)))
+    };
+    let all: Vec<String> = (0..n).map(|_| sentence(NEXT.fetch_add(1, Ordering::Relaxed))).collect();
+    all.join(" ")
 }
 
 fn words(s: &str) -> usize {
@@ -88,7 +93,7 @@ fn a_paragraph_too_long_to_show_whole_is_cut_between_sentences() {
     let c = Corpus::new("long", &[("sky", long)]);
     let p = &c.find("comet", 1)[0];
     assert!(p.text.contains("The comet returned \u{2014} late."), "{}", p.text);
-    assert!(p.text.starts_with("We walked") && p.text.ends_with("the day."), "{}", p.text);
+    assert!(p.text.starts_with("We walked") && p.text.ends_with("that night."), "{}", p.text);
     assert!((150..=300).contains(&words(&p.text)), "{}", words(&p.text));
 }
 
@@ -160,6 +165,21 @@ fn code_attached_to_a_paragraph_is_not_printed_with_it() {
     let c = Corpus::new("code", &[("a", format!("```\n{code}```\nCopper pans. {}", plain(15)))]);
     let p = &c.find("copper", 1)[0];
     assert!(!p.text.contains("kettle") && p.text.contains("Copper pans."), "{}", p.text);
+}
+
+#[test]
+fn an_edited_long_paragraph_is_still_recognised_as_the_draft() {
+    let essay = format!("Rivers rise. {}", plain(60));
+    let c = Corpus::new("edited", &[("same", essay.clone()), ("other", format!("Rivers fall. {}", plain(16)))]);
+    let draft = format!("A new opening about rivers, with several more words in it. {essay}");
+    assert_eq!(titles(&c.find(&draft, 3)), ["other"]);
+}
+
+#[test]
+fn a_link_or_a_number_is_not_a_subject() {
+    let linked = format!("See https://example.org/a and 123456 for more. {}", plain(16));
+    let c = Corpus::new("link", &[("linked", linked)]);
+    assert!(c.find("Ferries: https://example.com/b or 987654", 3).is_empty());
 }
 
 #[test]

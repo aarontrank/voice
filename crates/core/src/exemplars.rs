@@ -59,7 +59,10 @@ fn count_words(text: &str) -> usize {
 
 /// Lowercased content words, with possessives and plurals folded together.
 fn terms(text: &str) -> impl Iterator<Item = String> + '_ {
-    text.split(|c: char| !c.is_alphanumeric() && c != '\'')
+    // Every other piece is the inside of a sentinel ("URL"), not the author's word.
+    text.split('\u{2766}')
+        .step_by(2)
+        .flat_map(|s| s.split(|c: char| !c.is_alphanumeric() && c != '\''))
         .filter_map(|w| {
             let w = w.trim_matches('\'').to_lowercase();
             let w = w.strip_suffix("'s").unwrap_or(&w);
@@ -72,6 +75,16 @@ fn terms(text: &str) -> impl Iterator<Item = String> + '_ {
             let plural = w.len() > 3 && w.ends_with('s') && !w.ends_with("ss");
             Some(w[..w.len() - plural as usize].to_string())
         })
+}
+
+/// Sentences long enough that finding one twice means the same piece of
+/// writing, not a shared sign-off.
+fn distinctive(text: &str) -> impl Iterator<Item = String> + '_ {
+    segment::paragraphs(text)
+        .into_iter()
+        .flat_map(segment::sentences)
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| count_words(s) >= 8)
 }
 
 /// The draft's terms, each with an index and its number of uses.
@@ -154,6 +167,11 @@ pub fn find(
         .iter()
         .filter_map(|d| Some((d, units(&store.read_norm(&d.sha).ok()?, &q))))
         .collect();
+    if records.is_empty() {
+        return Err(Error::Unsupported(
+            "the profile has no documents to search".into(),
+        ));
+    }
     if docs.is_empty() {
         return Err(Error::Unsupported(
             "no archived text to search; a profile imported without its documents needs a \
@@ -162,14 +180,12 @@ pub fn find(
         ));
     }
 
-    // A shorter line, such as a sign-off, turns up in unrelated pieces.
-    const DISTINCTIVE: usize = 20;
-    let repeats = |units: &[Unit], seen: &HashSet<&str>| {
-        units
-            .iter()
-            .any(|u| u.words >= DISTINCTIVE && seen.contains(u.text.as_str()))
+    // Most of the passage is already in the draft, or in a passage chosen before.
+    let repeats = |text: &str, seen: &HashSet<String>| {
+        let all: Vec<String> = distinctive(text).collect();
+        all.iter().filter(|s| seen.contains(*s)).count() * 2 > all.len()
     };
-    let mut seen: HashSet<&str> = segment::paragraphs(&draft).into_iter().collect();
+    let mut seen: HashSet<String> = distinctive(&draft).collect();
     let mut candidates = Vec::new();
     for (doc, (_, units)) in docs.iter().enumerate() {
         for start in 0..units.len() {
@@ -224,39 +240,41 @@ pub fn find(
 
     // Style needs the tagger, so it is measured for a shortlist only.
     let mut used = HashSet::new();
-    let mut shortlist: Vec<(f64, &Candidate)> = Vec::new();
+    let mut shortlist: Vec<(f64, &Candidate, String)> = Vec::new();
     for (score, c) in ranked {
         if shortlist.len() >= n.saturating_mul(4) {
             break;
         }
+        if used.contains(&c.doc) {
+            continue;
+        }
         let units = &docs[c.doc].1[c.units.clone()];
-        if used.contains(&c.doc) || repeats(units, &seen) {
+        let text: Vec<&str> = units.iter().map(|u| u.text.as_str()).collect();
+        let text = text.join("\n\n");
+        if repeats(&text, &seen) {
             continue;
         }
         used.insert(c.doc);
-        let text: Vec<&str> = units.iter().map(|u| u.text.as_str()).collect();
-        let distance = style_distance(&text.join("\n\n"), stats, tagger);
-        shortlist.push((score / (1.0 + distance), c));
+        let distance = style_distance(&text, stats, tagger);
+        shortlist.push((score / (1.0 + distance), c, text));
     }
     shortlist.sort_by(|a, b| b.0.total_cmp(&a.0));
 
     let mut out = Vec::new();
-    for (_, c) in shortlist {
+    for (_, c, text) in shortlist {
         if out.len() == n {
             break;
         }
-        let (record, units) = &docs[c.doc];
-        let units = &units[c.units.clone()];
-        // Another version of a piece already chosen.
-        if repeats(units, &seen) {
+        if repeats(&text, &seen) {
             continue;
         }
-        seen.extend(units.iter().map(|u| u.text.as_str()));
+        seen.extend(distinctive(&text));
+        let (record, units) = &docs[c.doc];
         out.push(Passage {
             title: record.title.clone(),
             date: record.date.clone(),
             words: c.words,
-            text: as_written(store, record, units),
+            text: as_written(store, record, &units[c.units.clone()]),
         });
     }
     Ok(out)

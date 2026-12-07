@@ -49,11 +49,21 @@ pub struct Report {
 /// still be alive.
 pub struct Lock {
     path: PathBuf,
-    /// The previous writer died holding the lock, so the profile's manifest and
-    /// vectors may disagree: call `ingest::rebuild_vectors` before relying on them.
-    pub took_over: bool,
+    marker: PathBuf,
 }
 impl Lock {
+    /// An earlier writer died part way, so the profile's manifest and vectors may
+    /// disagree: call `ingest::rebuild_vectors` before relying on them, then
+    /// `repaired`.
+    pub fn needs_repair(&self) -> bool {
+        self.marker.exists()
+    }
+    pub fn repaired(&self) -> Result<()> {
+        if self.needs_repair() {
+            io(std::fs::remove_file(&self.marker), &self.marker)?;
+        }
+        Ok(())
+    }
     pub fn acquire(st: &Store, name: &str) -> Result<Self> {
         Store::validate_name(name)?;
         let journal = st.root().join(format!("{name}.batch-journal.json"));
@@ -71,7 +81,7 @@ impl Lock {
                 .open(&path)
         };
         let mut opened = create();
-        let mut took_over = false;
+        let marker = st.root().join(format!("{name}.needs-repair"));
         if matches!(&opened, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists) {
             // Two processes may find the same dead lock, and the slower one must
             // not delete the faster one's new lock. SQLite's file lock, unlike a
@@ -83,19 +93,20 @@ impl Lock {
                 .ok()
                 .and_then(|s| s.trim().parse::<u32>().ok());
             if let Some(pid) = owner.filter(|pid| is_dead(*pid)) {
+                // Outlives this process, which may fail before it can repair.
+                io(std::fs::write(&marker, ""), &marker)?;
                 io(std::fs::remove_file(&path), &path)?;
                 eprintln!(
                     "the last writer of '{name}' (process {pid}) died without finishing; \
                      taking over its lock"
                 );
-                took_over = true;
             }
             opened = create();
         }
         let mut f = opened.map_err(|e| Error::Unsupported(format!("cannot acquire {}: {e}; another writer may be active. If none is, remove this file and run --rebuild",path.display())))?;
         use std::io::Write;
         io(writeln!(f, "{}", std::process::id()), &path)?;
-        Ok(Self { path, took_over })
+        Ok(Self { path, marker })
     }
 }
 impl Drop for Lock {
@@ -260,12 +271,12 @@ pub fn run(
             ));
         }
     }
-    let _lock = if dry {
+    let lock = if dry {
         None
     } else {
         Some(Lock::acquire(st, name)?)
     };
-    let repair = _lock.as_ref().is_some_and(|l| l.took_over) && st.exists(name);
+    let repair = lock.as_ref().is_some_and(Lock::needs_repair) && st.exists(name);
     let planned = plan(st, name, &batch, dry)?;
     if dry || (!repair && planned.changed == 0 && planned.removed == 0 && batch.default_register.is_none()) {
         return Ok(planned);
@@ -419,6 +430,9 @@ pub fn run(
     ps.manifest.checkpoint()?;
     drop(ps);
     swap_in(st, name, stage)?;
+    if let Some(lock) = &lock {
+        lock.repaired()?;
+    }
     Ok(report)
 }
 

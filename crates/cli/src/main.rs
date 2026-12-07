@@ -326,6 +326,7 @@ fn rebuild(
     };
     let tagger = tagger::embedded();
     let n = ingest::rebuild_vectors(ps, &tagger)?;
+    ingest::set_window(ps, &window)?;
     let bg = background::Background::load(st.root())?;
     let p = profile::rebuild_full(ps, &window, &bg, &tagger)?;
     let cal = calibrate::recalibrate(ps, &window, &bg, cli.seed)?;
@@ -362,7 +363,10 @@ fn rebuild_all(cli: &Cli, st: &store::Store) -> Result<u8, Error> {
     let mut failed = 0;
     for name in &names {
         let done = voice_analyzer_core::batch::Lock::acquire(st, name)
-            .and_then(|_writer| rebuild(cli, st, &st.open_profile(name)?, &format!("{name}: ")));
+            .and_then(|writer| {
+                rebuild(cli, st, &st.open_profile(name)?, &format!("{name}: "))?;
+                writer.repaired()
+            });
         if let Err(e) = done {
             eprintln!("{name}: {e}");
             failed += 1;
@@ -451,11 +455,12 @@ fn run(cli: &Cli) -> Result<u8, Error> {
     }
 
     if let Some(name) = &cli.delete {
-        let _writer = voice_analyzer_core::batch::Lock::acquire(&st, name)?;
+        let writer = voice_analyzer_core::batch::Lock::acquire(&st, name)?;
         let ps = st.open_profile(name)?;
         let (docs, words) = ps.manifest.totals()?;
         drop(ps);
         st.delete_profile(name)?;
+        writer.repaired()?;
         println!("deleted profile '{name}' ({docs} documents, {words} words)");
         return Ok(EXIT_OK);
     }
@@ -537,8 +542,9 @@ fn run(cli: &Cli) -> Result<u8, Error> {
     // Import runs before the profile is opened: the whole point is that the
     // profile does not exist yet.
     if let Some(src) = &cli.import {
-        let _writer = voice_analyzer_core::batch::Lock::acquire(&st, &cli.profile)?;
+        let writer = voice_analyzer_core::batch::Lock::acquire(&st, &cli.profile)?;
         let n = voice_analyzer_core::bundle::import(&st, &cli.profile, src, cli.yes)?;
+        writer.repaired()?;
         println!("imported {} files into profile '{}'", n, cli.profile);
         println!("  run --rebuild if the bundle came from a different build");
         return Ok(EXIT_OK);
@@ -590,13 +596,14 @@ fn run(cli: &Cli) -> Result<u8, Error> {
         Err(e) => return Err(e),
     };
 
-    if writer.as_ref().is_some_and(|w| w.took_over) && !cli.rebuild {
+    if let Some(writer) = writer.as_ref().filter(|w| w.needs_repair() && !cli.rebuild) {
         let window = ingest::stored_window(&ps)?;
         let bg = background::Background::load(st.root())?;
         let tagger = tagger::embedded();
         ingest::rebuild_vectors(&ps, &tagger)?;
         profile::rebuild_full(&ps, &window, &bg, &tagger)?;
         calibrate::recalibrate(&ps, &window, &bg, cli.seed)?;
+        writer.repaired()?;
         eprintln!("rebuilt '{}' from its archive first", ps.name);
     }
 
@@ -659,6 +666,9 @@ fn run(cli: &Cli) -> Result<u8, Error> {
 
     if cli.rebuild {
         rebuild(cli, &st, &ps, "")?;
+        if let Some(writer) = &writer {
+            writer.repaired()?;
+        }
         return Ok(EXIT_OK);
     }
 
@@ -1095,12 +1105,22 @@ fn choose_register(
             .map(|r| r.tag.clone())
         }),
         t => {
-            if p.register(t).is_none() {
-                return Err(Error::Unsupported(format!(
+            if p.register(t).is_some() {
+                Some(t.to_string())
+            } else {
+                let mut why = format!(
                     "register '{t}' is missing or too small; choose a ready register or 'whole'"
-                )));
+                );
+                if cli.tag.is_empty() {
+                    why.push_str(" with --default-register, or --tag for one command");
+                }
+                // Reading statistics is how to find out which registers are ready.
+                if text.is_some() || !cli.tag.is_empty() {
+                    return Err(Error::Unsupported(why));
+                }
+                eprintln!("{why}; showing the whole profile");
+                None
             }
-            Some(t.to_string())
         }
     };
     let selection = format!(
