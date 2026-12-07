@@ -678,7 +678,10 @@ pub fn fingerprint(store: &ProfileStore, bg: &Background) -> Result<String> {
             d.keep_code,
         ))?);
     }
-    h.update(serde_json::to_vec(&bg.stats)?);
+    let mut stats = bg.stats.clone();
+    // Reinstalling rebuilds the same background under a new date.
+    stats.built_at.clear();
+    h.update(serde_json::to_vec(&stats)?);
     h.update(serde_json::to_vec(&bg.windows.meta)?);
     for m in [&bg.impostors, &bg.windows.vectors] {
         for row in (0..m.rows()).filter_map(|i| m.row(i)) {

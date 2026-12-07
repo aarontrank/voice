@@ -2,14 +2,14 @@
 #
 # Installs voice_analyzer (§12).
 #
-# Personal-use scope (D2) makes this simple: build from source, symlink onto
-# PATH. No release archives, no checksums, no cross-compilation.
+# Personal-use scope (D2) makes this simple: build from source, copy onto PATH.
+# No release archives, no checksums, no cross-compilation.
 set -euo pipefail
 
 PREFIX="${HOME}/.local"
 INSTALL_SKILL=1
 PROFILE_BUILD=1
-LINK_MODE="symlink"
+LINK_MODE="copy"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
@@ -17,7 +17,8 @@ usage() {
 usage: ./install.sh [options]
 
   --prefix DIR   install into DIR/bin (default: ${HOME}/.local)
-  --copy         copy the binary instead of symlinking it
+  --symlink      link to the build in target/ instead of copying it, for
+                 development ('cargo clean' then removes the command)
   --debug        build in debug mode (much slower at runtime; for development)
   --no-skill     do not install the Claude Code skill
   -h, --help     show this message
@@ -27,7 +28,8 @@ EOF
 while [ $# -gt 0 ]; do
   case "$1" in
     --prefix)   PREFIX="${2:?--prefix needs a directory}"; shift 2 ;;
-    --copy)     LINK_MODE="copy"; shift ;;
+    --symlink)  LINK_MODE="symlink"; shift ;;
+    --copy)     LINK_MODE="copy"; shift ;; # the default; still accepted
     --debug)    PROFILE_BUILD=0; shift ;;
     --no-skill) INSTALL_SKILL=0; shift ;;
     -h|--help)  usage; exit 0 ;;
@@ -59,30 +61,42 @@ say "$(cargo --version)"
 step "generated assets"
 # The tagger and background corpus are built from Universal Dependencies
 # treebanks. Those are not redistributable in derived form (GUM is CC BY-NC-SA),
-# so they are generated here, once, for local use rather than shipped.
-NEED_ASSETS=0
-[ -s "${REPO}/assets/tagger.bin" ] || NEED_ASSETS=1
-for f in background_stats.json background_impostors.bin background_phrases.bin; do
-  [ -s "${REPO}/assets/${f}" ] || NEED_ASSETS=1
+# so they are generated here, for local use, rather than shipped.
+NEED_TAGGER=0
+[ -s "${REPO}/assets/tagger.bin" ] || NEED_TAGGER=1
+NEED_BACKGROUND=0
+for f in stats.json impostors.bin phrases.bin windows.bin windows.json; do
+  [ -s "${REPO}/assets/background_${f}" ] || NEED_BACKGROUND=1
+done
+HAVE_TREEBANKS=1
+for tb in ewt gum; do
+  for split in train dev test; do
+    [ -s "${REPO}/data/treebanks/${tb}/en_${tb}-ud-${split}.conllu" ] || HAVE_TREEBANKS=0
+  done
 done
 
-if [ "$NEED_ASSETS" -eq 0 ]; then
+if [ $((NEED_TAGGER + NEED_BACKGROUND + HAVE_TREEBANKS)) -eq 0 ]; then
   say "already present"
 else
-  say "not present — generating them now (one time, a few minutes)"
-  say "downloading Universal Dependencies treebanks (~44 MB)"
-  "${REPO}/scripts/fetch-corpora.sh" treebanks
+  if [ "$HAVE_TREEBANKS" -eq 0 ]; then
+    say "downloading Universal Dependencies treebanks (~44 MB)"
+    "${REPO}/scripts/fetch-corpora.sh" treebanks
+  fi
 
   # Staged deliberately: each generator is built without the asset it produces,
   # which is why the tools set default-features = false.
-  say "training the part-of-speech tagger"
-  ( cd "$REPO" && cargo run --release --quiet -p train-tagger -- --iters 10 >/dev/null )
-  [ -s "${REPO}/assets/tagger.bin" ] || { echo "  tagger training produced nothing" >&2; exit 1; }
-  say "tagger: $(du -h "${REPO}/assets/tagger.bin" | cut -f1)"
+  if [ "$NEED_TAGGER" -eq 1 ]; then
+    say "training the part-of-speech tagger (one time, a few minutes)"
+    ( cd "$REPO" && cargo run --release --quiet -p train-tagger -- --iters 10 >/dev/null )
+    [ -s "${REPO}/assets/tagger.bin" ] || { echo "  tagger training produced nothing" >&2; exit 1; }
+    say "tagger: $(du -h "${REPO}/assets/tagger.bin" | cut -f1)"
+  fi
 
+  # Every time, because it takes seconds and an update to how text is measured
+  # makes the old files wrong.
   say "building the background corpus"
   ( cd "$REPO" && cargo run --release --quiet -p build-background -- data/treebanks assets >/dev/null )
-  [ -s "${REPO}/assets/background_stats.json" ] || { echo "  background build produced nothing" >&2; exit 1; }
+  [ -s "${REPO}/assets/background_windows.json" ] || { echo "  background build produced nothing" >&2; exit 1; }
   say "background: $(du -ch "${REPO}"/assets/background_* | tail -1 | cut -f1)"
 
   say "see data/treebanks/ATTRIBUTION.txt for the source licenses"

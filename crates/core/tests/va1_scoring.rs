@@ -337,9 +337,11 @@ fn a_calibration_from_before_lengths_is_readable_but_not_used() {
 }
 
 #[test]
-fn regrouping_documents_into_works_makes_a_calibration_stale() {
-    let s = subject("regroup", 10, 300, no_heading);
+fn a_calibration_goes_stale_with_its_works_but_not_with_a_reinstall() {
+    let mut s = subject("regroup", 10, 300, no_heading);
     let ps = s.store();
+    // The installer regenerates the same background under a new date.
+    s.bg.stats.built_at = "2031-01-01".into();
     assert!(calibrate::load_fresh(&ps, &s.bg).is_ok());
     let sha = ps.manifest.list(&Filter::default()).unwrap()[0].sha.clone();
     ps.manifest.set_meta(&format!("group:{sha}"), "a novel").unwrap();
