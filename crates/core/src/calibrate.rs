@@ -156,8 +156,8 @@ pub struct Calibration {
     pub n_genuine: usize,
     pub n_impostor: usize,
     pub seed: u64,
-    // Everything from here to `genuine_deviation_p90` describes a 400-word draft,
-    // or the nearest length that has a score. Scoring uses `by_length`.
+    // Everything from here to `genuine_deviation_p90` describes a 400-word
+    // draft. Scoring uses `by_length`.
     pub auc: f64,
     pub eer: f64,
     pub score_at_far5: u8,
@@ -189,9 +189,7 @@ pub struct LengthFit {
     /// The length `fusion` was fitted at: another one when too little of other
     /// people's writing is this long.
     pub fitted_at: usize,
-    /// `None` when strangers' passages of this length are as close to the profile
-    /// as the author's: a draft this long gets no score.
-    pub fusion: Option<Fusion>,
+    pub fusion: Fusion,
     /// Log-odds that 75% of the author's own passages reach.
     pub pass: f64,
     /// Log-odds that 5% of other people's passages reach.
@@ -320,31 +318,21 @@ impl Calibration {
 
     /// `None` when this calibration cannot support a score (D11).
     pub fn score(&self, raw: &Raw, words: u64) -> Option<u8> {
-        self.read(words, |_, fusion| fusion.logit(raw))
+        self.read(words, |f| f.fusion.logit(raw))
     }
 
     /// The score that 75% of the author's own writing of this length reaches.
     pub fn pass_mark(&self, words: u64) -> Option<u8> {
-        self.read(words, |f, _| f.pass)
+        self.read(words, |f| f.pass)
     }
 
     /// The score that 5% of other people's writing of this length reaches.
     pub fn far5(&self, words: u64) -> Option<u8> {
-        self.read(words, |f, _| f.far5)
+        self.read(words, |f| f.far5)
     }
 
-    fn read(&self, words: u64, logit: impl Fn(&LengthFit, &Fusion) -> f64) -> Option<u8> {
-        let (lo, hi, share) = self.around(words).filter(|_| self.usable)?;
-        let of = |f: &LengthFit| Some(logit(f, f.fusion.as_ref()?));
-        // A fit that contributes nothing at this length may be missing.
-        let mixed = if share >= 1.0 {
-            of(hi)?
-        } else if share <= 0.0 {
-            of(lo)?
-        } else {
-            of(lo)? * (1.0 - share) + of(hi)? * share
-        };
-        Some(points(mixed))
+    fn read(&self, words: u64, logit: impl Fn(&LengthFit) -> f64) -> Option<u8> {
+        self.at(words, logit).filter(|_| self.usable).map(points)
     }
 
     /// §7.5 step 5: say plainly when 0-100 does not mean much on this profile,
@@ -564,34 +552,26 @@ fn nearest(lengths: impl Iterator<Item = usize>, words: usize) -> Option<usize> 
 
 fn calibrate(pops: &[Population], seed: u64) -> Calibration {
     let mut cal = Calibration::unusable(seed, Vec::new());
-    let tested = |p: &Population| p.impostor.len() >= MIN_IMPOSTOR;
-    let fitted: Vec<(&Population, Fusion)> = pops
-        .iter()
-        .filter(|p| tested(p))
-        .filter_map(|p| Some((p, Fusion::fit(&p.genuine, &p.impostor)?)))
-        .collect();
-    // Where a length's fit comes from. Only an untested length borrows: one that
-    // was tested and failed would pass strangers under anyone's fit.
-    let source = |p: &Population| {
-        let i = nearest(fitted.iter().map(|(f, _)| f.words), p.words)?;
-        (!tested(p) || fitted[i].0.words == p.words).then_some(fitted[i])
-    };
+    let mut fitted: Vec<(&Population, Fusion)> = Vec::new();
+    for p in pops.iter().filter(|p| p.impostor.len() >= MIN_IMPOSTOR) {
+        match Fusion::fit(&p.genuine, &p.impostor) {
+            Some(f) => fitted.push((p, f)),
+            None => cal.notes.push(format!(
+                "no score: at about {} words, other people's passages are as close to this \
+                 profile as the author's own (D11)",
+                p.words
+            )),
+        }
+    }
     let logits = |f: &Fusion, xs: &[Raw]| xs.iter().map(|r| f.logit(r)).collect::<Vec<f64>>();
 
     for p in pops {
-        let source = source(p);
-        if tested(p) && source.is_none() {
-            cal.notes.push(format!(
-                "no score for drafts of about {} words: other people's passages of that \
-                 length are as close to this profile as the author's own",
-                p.words
-            ));
-        }
+        let source = nearest(fitted.iter().map(|(f, _)| f.words), p.words).map(|i| fitted[i]);
         let devs: Vec<f64> = p.genuine.iter().map(|r| r.deviation).collect();
         cal.by_length.push(LengthFit {
             words: p.words,
             fitted_at: source.map_or(0, |(from, _)| from.words),
-            fusion: source.map(|(_, f)| f),
+            fusion: source.map_or_else(Fusion::default, |(_, f)| f),
             pass: source.map_or(0.0, |(_, f)| quantile(&logits(&f, &p.genuine), 0.25)),
             far5: source.map_or(0.0, |(from, f)| quantile(&logits(&f, &from.impostor), 0.95)),
             deviation_mean: devs.iter().sum::<f64>() / devs.len() as f64,
@@ -600,19 +580,21 @@ fn calibrate(pops: &[Population], seed: u64) -> Calibration {
         });
     }
 
-    let scored: Vec<(&Population, (&Population, Fusion))> =
-        pops.iter().filter_map(|p| Some((p, source(p)?))).collect();
-    let Some(middle) = nearest(scored.iter().map(|(p, _)| p.words), SUMMARY_WORDS) else {
-        if cal.notes.is_empty() {
-            cal.notes.push(format!(
-                "too little text to calibrate: a score needs {MIN_GENUINE} passages of one \
-                 length by the author and {MIN_IMPOSTOR} by other people (D11)"
-            ));
-        }
+    // All or nothing: the report, the loop advice and the passage scores rely on
+    // a usable calibration having a score for every draft.
+    if !cal.notes.is_empty() {
         return cal;
-    };
-    let (middle, (from, fusion)) = scored[middle];
-    let at = middle.words as u64;
+    }
+    if fitted.is_empty() {
+        cal.notes.push(format!(
+            "too little text to calibrate: a score needs {MIN_GENUINE} passages of one length \
+             by the author and {MIN_IMPOSTOR} by other people (D11)"
+        ));
+        return cal;
+    }
+    let middle = &pops[nearest(pops.iter().map(|p| p.words), SUMMARY_WORDS).unwrap_or(0)];
+    let source = nearest(fitted.iter().map(|(f, _)| f.words), middle.words).unwrap_or(0);
+    let (from, fusion) = fitted[source];
     let chance = |xs: &[Raw]| xs.iter().map(|r| sigmoid(fusion.logit(r))).collect::<Vec<f64>>();
     let (g, im) = (chance(&middle.genuine), chance(&from.impostor));
     cal.usable = true;
@@ -620,12 +602,12 @@ fn calibrate(pops: &[Population], seed: u64) -> Calibration {
     cal.n_impostor = im.len();
     cal.auc = auc(&g, &im);
     cal.eer = eer(&g, &im);
-    cal.recommended_threshold = cal.pass_mark(at).unwrap_or(0);
-    cal.score_at_far5 = cal.far5(at).unwrap_or(0);
+    cal.recommended_threshold = cal.pass_mark(SUMMARY_WORDS as u64).unwrap_or(0);
+    cal.score_at_far5 = cal.far5(SUMMARY_WORDS as u64).unwrap_or(0);
     cal.score_at_far1 = (quantile(&im, 0.99) * 100.0).round() as u8;
     let m = g.iter().sum::<f64>() / g.len() as f64;
     cal.genuine_sd = (g.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (g.len() - 1) as f64).sqrt();
-    cal.genuine_deviation_p90 = cal.at(at, |f| f.deviation_p90).unwrap_or(0.0);
+    cal.genuine_deviation_p90 = cal.at(SUMMARY_WORDS as u64, |f| f.deviation_p90).unwrap_or(0.0);
 
     if cal.auc >= 0.999 {
         cal.notes.push(
@@ -802,27 +784,13 @@ mod tests {
         }
     }
 
-    /// Strangers' drafts would otherwise pass, whichever length lent the fit.
+    /// Strangers' drafts of that length would otherwise pass.
     #[test]
-    fn a_length_where_strangers_are_as_close_as_the_author_gets_no_score() {
+    fn one_length_where_strangers_are_as_close_as_the_author_refuses_the_calibration() {
         let cal = calibrate(&[population(100, -0.2), population(200, 0.4)], 1);
-        let stranger = population(100, 0.0).impostor[0];
-        assert!(cal.usable);
-        for words in [50, 100, 150] {
-            assert_eq!(cal.score(&stranger, words), None, "{words} words");
-            assert_eq!(cal.pass_mark(words), None, "{words} words");
-        }
-        assert!(cal.score(&stranger, 200) < cal.pass_mark(200));
-        assert_eq!(cal.recommended_threshold, cal.pass_mark(400).unwrap());
-        assert!(cal.notes.iter().any(|n| n.contains("100 words")), "{:?}", cal.notes);
-
-        // The summary never describes a length that has no score.
-        let middle = calibrate(&[population(200, 0.4), population(400, -0.2)], 1);
-        assert_eq!(Some(middle.recommended_threshold), middle.pass_mark(200));
-
-        let hopeless = calibrate(&[population(100, -0.2)], 1);
-        assert!(!hopeless.usable);
-        assert!(hopeless.notes[0].contains("no score"), "{:?}", hopeless.notes);
+        assert!(!cal.usable);
+        assert_eq!(cal.by_length.len(), 2, "diagnostics still match lengths");
+        assert!(cal.notes[0].contains("100 words"), "{:?}", cal.notes);
         assert!(calibrate(&[], 1).notes[0].contains("too little text"));
     }
 
@@ -831,7 +799,7 @@ mod tests {
         let fit = |words, pass| LengthFit {
             words,
             fitted_at: words,
-            fusion: Some(Fusion::default()),
+            fusion: Fusion::default(),
             pass,
             far5: 0.0,
             deviation_mean: 0.0,
