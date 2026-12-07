@@ -26,8 +26,7 @@ use serde::{Deserialize, Serialize};
 mod fusion;
 pub mod windows;
 
-/// Whole background documents used at each length when the background has no
-/// passages cut to length.
+/// Whole background documents used when the background has no passages.
 const IMPOSTOR_SAMPLE: usize = 200;
 /// Populations a length needs before it gets a fit of its own.
 const MIN_GENUINE: usize = 8;
@@ -471,12 +470,19 @@ fn populations(c: &Corpus, vectors: &Vectors, bg: &Background, rounds: &Rounds) 
     let full = loo.stats_without(&[]);
     let full_z = score::mean_z(&full, bg);
 
+    let by_length = windows::LENGTHS.map(|words| {
+        let own = c.own.iter().filter(|w| w.length == words);
+        (words, own.collect::<Vec<&windows::Own>>())
+    });
+    let enough = || by_length.iter().filter(|(_, own)| own.len() >= MIN_GENUINE);
+    // A background without passages is compared whole, and only with passages as
+    // long as its documents: next to those, anyone's short text looks foreign.
+    let typical = bg.stats.words as usize / bg.stats.docs.max(1);
+    let whole_at = nearest(enough().map(|(words, _)| *words), typical.max(1));
+
     let mut out = Vec::new();
-    for words in windows::LENGTHS {
-        let own: Vec<&windows::Own> = c.own.iter().filter(|w| w.length == words).collect();
-        if own.len() < MIN_GENUINE {
-            continue;
-        }
+    for (i, (words, own)) in enough().enumerate() {
+        let words = *words;
         let genuine = own
             .par_iter()
             .map(|w| {
@@ -499,7 +505,12 @@ fn populations(c: &Corpus, vectors: &Vectors, bg: &Background, rounds: &Rounds) 
 
         let scalar = ScalarStats::of(&own.iter().map(|w| &w.vector[..]).collect::<Vec<_>>());
         let stats = scalar.over(&full);
-        let impostor = others(bg, words)
+        let others = if bg.windows.meta.is_empty() && whole_at != Some(i) {
+            Vec::new()
+        } else {
+            others(bg, words)
+        };
+        let impostor = others
             .into_par_iter()
             .map(|(v, source)| score::measure(v, &stats, &full_z, bg, rounds, Some(source)))
             .collect();
@@ -539,23 +550,16 @@ fn nearest(lengths: impl Iterator<Item = usize>, words: usize) -> Option<usize> 
         .map(|(i, _)| i)
 }
 
-fn calibrate(
-    c: &Corpus,
-    vectors: &Vectors,
-    bg: &Background,
-    rounds: &Rounds,
-    seed: u64,
-) -> Calibration {
+fn calibrate(pops: &[Population], seed: u64) -> Calibration {
     let mut cal = Calibration::unusable(seed, Vec::new());
-    let pops = populations(c, vectors, bg, rounds);
     let fitted: Vec<(&Population, Fusion)> = pops
         .iter()
         .filter(|p| p.impostor.len() >= MIN_IMPOSTOR)
-        .map(|p| (p, Fusion::fit(&p.genuine, &p.impostor)))
+        .filter_map(|p| Some((p, Fusion::fit(&p.genuine, &p.impostor)?)))
         .collect();
     let logits = |f: &Fusion, xs: &[Raw]| xs.iter().map(|r| f.logit(r)).collect::<Vec<f64>>();
 
-    for p in &pops {
+    for p in pops {
         let source = nearest(fitted.iter().map(|(p, _)| p.words), p.words).map(|i| fitted[i]);
         let devs: Vec<f64> = p.genuine.iter().map(|r| r.deviation).collect();
         cal.by_length.push(LengthFit {
@@ -574,10 +578,16 @@ fn calibrate(
         .map(|i| &pops[i])
         .and_then(|p| Some((p, nearest(fitted.iter().map(|(f, _)| f.words), p.words)?)))
     else {
-        cal.notes.push(format!(
-            "too little text to calibrate: a score needs {MIN_GENUINE} passages of one length \
-             by the author and {MIN_IMPOSTOR} by other people (D11)"
-        ));
+        cal.notes.push(if pops.iter().any(|p| p.impostor.len() >= MIN_IMPOSTOR) {
+            "the author's own passages are no closer to this profile than other people's are, \
+             so no score is defined (D11)"
+                .into()
+        } else {
+            format!(
+                "too little text to calibrate: a score needs {MIN_GENUINE} passages of one \
+                 length by the author and {MIN_IMPOSTOR} by other people (D11)"
+            )
+        });
         return cal;
     };
     let (from, fusion) = fitted[source];
@@ -751,6 +761,41 @@ mod tests {
         assert_eq!(left_out(&works("aaaabcd"), 1), [1], "too little would remain");
     }
 
+    /// `gap` is how much closer the author is than strangers are.
+    fn population(words: usize, gap: f64) -> Population {
+        let cloud = |n: usize, middle: f64| {
+            let at = |i: usize| middle + 0.05 * (i % 5) as f64;
+            let raw = |i| Raw {
+                delta_cosine: 1.0 - at(i),
+                deviation: 1.0 - at(i),
+                impostor: at(i),
+            };
+            (0..n).map(raw).collect::<Vec<Raw>>()
+        };
+        Population {
+            words,
+            genuine: cloud(20, 0.3 + gap),
+            impostor: cloud(40, 0.3),
+            scalar: ScalarStats::of(&[&[0.0; features::N_FEATURES]]),
+        }
+    }
+
+    /// A flat fit gives every draft the same score, which is also the pass mark.
+    #[test]
+    fn a_length_where_strangers_are_as_close_as_the_author_has_no_fit_of_its_own() {
+        let cal = calibrate(&[population(100, -0.2), population(200, 0.4)], 1);
+        assert!(cal.usable);
+        assert_eq!(cal.by_length[0].fitted_at, 200);
+        let stranger = population(100, 0.0).impostor[0];
+        assert!(cal.score(&stranger, 200) < cal.pass_mark(200));
+
+        let hopeless = calibrate(&[population(100, -0.2)], 1);
+        assert!(!hopeless.usable);
+        assert_eq!(hopeless.score(&stranger, 100), None);
+        assert!(hopeless.notes[0].contains("no closer"), "{:?}", hopeless.notes);
+        assert!(calibrate(&[], 1).notes[0].contains("too little text"));
+    }
+
     #[test]
     fn marks_interpolate_between_lengths_and_hold_at_the_ends() {
         let fit = |words, pass| LengthFit {
@@ -839,7 +884,7 @@ pub fn recalibrate(
         }
         let own = windows::cut(store, &docs, &vectors, &tagger)?;
         let corpus = Corpus { docs, works, own };
-        let mut cal = calibrate(&corpus, &vectors, background, &rounds, seed);
+        let mut cal = calibrate(&populations(&corpus, &vectors, background, &rounds), seed);
         if let Some(note) = too_small {
             cal.usable = false;
             cal.notes = vec![note];

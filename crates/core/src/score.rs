@@ -413,8 +413,6 @@ mod tests {
         assert_eq!(Rounds::new(&bg, 1).wins(&[], &[], None), 0.5);
     }
 
-    /// Columns the background never or hardly ever uses are the ones that used to
-    /// swamp every comparison.
     #[test]
     fn no_column_counts_for_more_than_three_background_sigmas() {
         let mut bg = crowd();
@@ -703,8 +701,8 @@ fn verdict(first: u8, draws: &[u8], pass: u8) -> (&'static str, usize) {
     let worst = (0..draws.len()).min_by_key(|i| distance(draws[*i])).unwrap_or(0);
     let word = match against {
         0 => "holds",
-        1 => "soft",
-        _ => "overfit",
+        n if n > 1 && passes => "overfit",
+        _ => "soft",
     };
     (word, worst)
 }
@@ -874,7 +872,12 @@ mod verify_tests {
     #[test]
     fn one_draw_across_the_pass_mark_is_soft() {
         assert_eq!(verdict(70, &[65, 50, 72], 60), ("soft", 1));
-        assert_eq!(verdict(50, &[65, 40, 52], 60), ("soft", 0), "a fail that turned into a pass");
+    }
+
+    /// Nothing was fitted to the metric when the other draws like the draft better.
+    #[test]
+    fn a_failing_draft_is_at_worst_soft() {
+        assert_eq!(verdict(50, &[65, 40, 66], 60), ("soft", 2));
     }
 
     #[test]

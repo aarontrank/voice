@@ -32,8 +32,10 @@ fn mean_var(xs: &[Raw], i: usize) -> (f64, f64) {
 }
 
 impl Fusion {
-    /// Both populations must be non-empty.
-    pub fn fit(genuine: &[Raw], impostor: &[Raw]) -> Fusion {
+    /// `None` when the author is no closer to their own profile than strangers
+    /// are. Every draft would then score exactly the pass mark, and so pass. Both
+    /// populations must be non-empty.
+    pub fn fit(genuine: &[Raw], impostor: &[Raw]) -> Option<Fusion> {
         let mut f = Fusion::default();
         for (i, least) in MIN_SCALE.iter().enumerate() {
             let (mg, vg) = mean_var(genuine, i);
@@ -43,7 +45,7 @@ impl Fusion {
         }
         let closeness = |xs: &[Raw]| xs.iter().map(|r| f.closeness(r)).collect::<Vec<f64>>();
         (f.slope, f.bias) = platt(&closeness(genuine), &closeness(impostor));
-        f
+        (f.slope > 1e-6).then_some(f)
     }
 
     fn closeness(&self, raw: &Raw) -> f64 {
@@ -113,14 +115,7 @@ fn platt(genuine: &[f64], impostor: &[f64]) -> (f64, f64) {
             break;
         }
     }
-    if a > 0.0 {
-        (a, b)
-    } else {
-        // The author is no closer to their own profile than strangers are, so
-        // every draft gets the same score.
-        let share = (target[0] + target[1]) / 2.0;
-        (0.0, (share / (1.0 - share)).ln())
-    }
+    (a, b)
 }
 
 #[cfg(test)]
@@ -153,10 +148,14 @@ mod tests {
 
     #[test]
     fn closer_on_any_scorer_never_lowers_the_score() {
+        let mut fitted = 0;
         for seed in 0..50 {
             let genuine = cloud([0.8, 1.0, 0.4], 0.3, 12, seed);
             let impostor = cloud([0.9, 1.1, 0.3], 0.3, 40, seed + 1000);
-            let f = Fusion::fit(&genuine, &impostor);
+            let Some(f) = Fusion::fit(&genuine, &impostor) else {
+                continue;
+            };
+            fitted += 1;
             let at = [0.85, 1.05, 0.35];
             for i in 0..3 {
                 let mut closer = at;
@@ -164,21 +163,22 @@ mod tests {
                 assert!(f.logit(&raw(closer)) >= f.logit(&raw(at)), "seed {seed}, scorer {i}");
             }
         }
+        assert!(fitted > 25, "only {fitted} of 50 fitted");
     }
 
     #[test]
     fn perfect_separation_keeps_probabilities_short_of_certain() {
-        let f = Fusion::fit(&cloud([0.1, 0.5, 0.9], 0.01, 20, 1), &cloud([1.0, 3.0, 0.0], 0.01, 100, 2));
+        let (near, far) = (cloud([0.1, 0.5, 0.9], 0.01, 20, 1), cloud([1.0, 3.0, 0.0], 0.01, 100, 2));
+        let f = Fusion::fit(&near, &far).unwrap();
         let p = |x| crate::calibrate::sigmoid(f.logit(&raw(x)));
         assert!((0.9..0.99).contains(&p([0.1, 0.5, 0.9])), "{}", p([0.1, 0.5, 0.9]));
         assert!(p([1.0, 3.0, 0.0]) < 0.05, "{}", p([1.0, 3.0, 0.0]));
     }
 
     #[test]
-    fn an_author_further_from_themself_than_strangers_gets_a_flat_score() {
-        let f = Fusion::fit(&cloud([1.0, 3.0, 0.0], 0.1, 20, 1), &cloud([0.1, 0.5, 0.9], 0.1, 50, 2));
-        assert_eq!(f.logit(&raw([0.1, 0.5, 0.9])), f.logit(&raw([1.0, 3.0, 0.0])));
-        let same = Fusion::fit(&[raw([0.5; 3]); 8], &[raw([0.5; 3]); 30]);
-        assert!(same.logit(&raw([0.5; 3])).is_finite());
+    fn an_author_no_closer_than_strangers_cannot_be_fitted() {
+        let (near, far) = (cloud([0.1, 0.5, 0.9], 0.1, 50, 2), cloud([1.0, 3.0, 0.0], 0.1, 20, 1));
+        assert_eq!(Fusion::fit(&far, &near), None);
+        assert_eq!(Fusion::fit(&[raw([0.5; 3]); 8], &[raw([0.5; 3]); 30]), None);
     }
 }

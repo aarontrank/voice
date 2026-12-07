@@ -225,7 +225,8 @@ fn main() -> ExitCode {
 
     let mut ok = !rows.is_empty();
     for ((length, f), (auc, own, others)) in LENGTHS.iter().zip(&mean).zip(FLOORS) {
-        if bg.is_bootstrap && (f[0] < auc || f[1] < own || f[2] > others) {
+        let inside = f[0] >= auc && f[1] >= own && f[2] <= others;
+        if bg.is_bootstrap && !inside {
             println!("{length} words is outside its floor: AUC {auc}, own {own}, others {others}");
             ok = false;
         }

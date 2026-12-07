@@ -220,7 +220,6 @@ impl Background {
         ((value - mean) / sd).clamp(-3.0, 3.0)
     }
 
-    /// The document impostor row `row` came from.
     pub fn source(&self, row: usize) -> u32 {
         self.stats.sources.get(row).copied().unwrap_or(row as u32)
     }
