@@ -5,7 +5,7 @@ use crate::doc::Doc;
 use crate::error::{io, Error, Result};
 use crate::features;
 use crate::normalize::{self, Options};
-use crate::store::manifest::DocRecord;
+use crate::store::manifest::{DocRecord, Filter};
 use crate::store::vectors::Vectors;
 use crate::store::{sha256_hex, ProfileStore};
 use crate::tagger::Tagger;
@@ -237,30 +237,63 @@ pub fn ingest(
         )?
     };
 
-    for path in &files {
-        ingest_one(store, &mut vectors, tagger, path, opts, &mut report)?;
-    }
+    let before = vectors.rows();
+    let result = files
+        .iter()
+        .try_for_each(|path| ingest_one(store, &mut vectors, tagger, path, opts, &mut report));
 
-    if !opts.dry_run && (!report.added.is_empty() || !report.too_short.is_empty()) {
+    // Also when a file failed: the ones before it are already in the manifest.
+    if !opts.dry_run && (vectors.rows() > before || !report.too_short.is_empty()) {
         vectors.save(&store.vectors_path())?;
     }
-    Ok(report)
+    result.map(|()| report)
+}
+
+/// Remembers the date window that `stored_window` gives every later rebuild.
+pub fn set_window(store: &ProfileStore, f: &Filter) -> Result<()> {
+    let window = serde_json::to_string(&(&f.since, &f.until))?;
+    store.manifest.set_meta("date_window", &window)
+}
+
+/// The profile's date window, for a writer to rebuild with. It is kept in the
+/// manifest because a crash can cut profile.json short; a profile from before
+/// that has it copied over here.
+pub fn stored_window(store: &ProfileStore) -> Result<Filter> {
+    if let Some(window) = store.manifest.meta("date_window")? {
+        let (since, until) = serde_json::from_str(&window)?;
+        return Ok(Filter {
+            since,
+            until,
+            ..Default::default()
+        });
+    }
+    let p = crate::profile::load(store).map_err(|e| {
+        Error::Corrupt(format!(
+            "{}: {e}; its date window is unknown, so rebuild with --all-dates, --since or --until",
+            store.profile_path().display()
+        ))
+    })?;
+    let window = p.map_or_else(Filter::default, |p| Filter {
+        since: p.since,
+        until: p.until,
+        ..Default::default()
+    });
+    set_window(store, &window)?;
+    Ok(window)
 }
 
 /// Re-extracts features for every archived document (§4: the archive is the
-/// source of truth, so a registry change costs a rebuild, never data).
+/// source of truth, so a registry change costs a rebuild, never data). Word
+/// counts are taken again too, so a document can cross `MIN_WORDS` either way.
+/// Returns the number of vectors.
 pub fn rebuild_vectors(store: &ProfileStore, tagger: &Tagger<'_>) -> Result<usize> {
-    let docs = store.manifest.list(&crate::store::manifest::Filter {
+    let mut docs = store.manifest.list(&Filter {
         include_short: true,
         ..Default::default()
     })?;
     let mut vectors = Vectors::new(features::schema_version(), features::N_FEATURES);
-    let mut n = 0;
 
-    for d in &docs {
-        if d.too_short {
-            continue;
-        }
+    for d in &mut docs {
         // Rebuild from the *raw* archive, re-running normalization under the
         // options this document was ingested with.
         //
@@ -281,16 +314,23 @@ pub fn rebuild_vectors(store: &ProfileStore, tagger: &Tagger<'_>) -> Result<usiz
         );
         store.archive(&d.sha, &d.ext, &raw, &norm.text)?;
         let doc = Doc::build(&norm, tagger);
-        let v = features::extract(&doc, tagger);
-        let row = vectors.push(&v) as i64;
-        let mut rec = d.clone();
-        rec.row = row;
-        store.manifest.insert(&rec)?;
-        crate::parsed_cache::save(store, &rec, &doc)?;
-        n += 1;
+        d.words = doc.word_count;
+        d.sentences = doc.sentences.len() as u64;
+        d.too_short = d.words < MIN_WORDS;
+        d.row = if d.too_short {
+            -1
+        } else {
+            vectors.push(&features::extract(&doc, tagger)) as i64
+        };
+        crate::parsed_cache::save(store, d, &doc)?;
     }
+    // Only now that nothing can fail: a half-renumbered manifest would pair
+    // documents with each other's vectors.
     vectors.save(&store.vectors_path())?;
-    Ok(n)
+    for d in &docs {
+        store.manifest.insert(d)?;
+    }
+    Ok(vectors.rows())
 }
 
 /// Removes a document and compacts the matrix so row indices stay dense.

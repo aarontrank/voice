@@ -49,8 +49,13 @@ struct Cli {
     #[arg(long, requires = "against", conflicts_with_all = ["auto_register", "analyze", "compare"])]
     evaluate_groups: bool,
 
-    /// Score a file against a profile
-    #[arg(short = 'a', long, value_name = "PATH")]
+    /// Score a file (or '-') against a profile. Exits 0 only if it reaches the
+    /// pass mark, 2 if it does not, 3 if no score is possible
+    #[arg(short = 'a', long, value_name = "PATH", conflicts_with_all = [
+        "ingest", "batch", "forget", "rebuild", "create", "delete", "list", "stats", "ls_corpus",
+        "default_register", "export", "import", "compare", "exemplars", "build_background",
+        "add_background", "background_stats", "self_test", "uninstall",
+    ])]
     analyze: Option<PathBuf>,
 
     /// Profile to use
@@ -83,9 +88,18 @@ struct Cli {
     #[arg(long, value_name = "PATH|SHA")]
     forget: Option<String>,
 
-    /// Recompute all vectors from the archive
+    /// Recompute all vectors from the archive. --since/--until set the profile's
+    /// date window, which then lasts until the next --rebuild that changes it
     #[arg(long)]
     rebuild: bool,
+
+    /// With --rebuild: rebuild every profile
+    #[arg(long, requires = "rebuild", conflicts_with_all = ["since", "until", "all_dates"])]
+    all: bool,
+
+    /// With --rebuild: drop the profile's date window
+    #[arg(long, requires = "rebuild", conflicts_with_all = ["since", "until"])]
+    all_dates: bool,
 
     /// List archived documents
     #[arg(long = "ls-corpus")]
@@ -123,11 +137,11 @@ struct Cli {
     #[arg(long = "dry-run")]
     dry_run: bool,
 
-    /// Restrict the profile to documents on or after this date
+    /// With --rebuild or --ls-corpus: only documents on or after this date
     #[arg(long, value_name = "YYYY-MM-DD")]
     since: Option<String>,
 
-    /// Restrict the profile to documents on or before this date
+    /// With --rebuild or --ls-corpus: only documents on or before this date
     #[arg(long, value_name = "YYYY-MM-DD")]
     until: Option<String>,
 
@@ -181,7 +195,8 @@ struct Cli {
     #[arg(long)]
     verify: bool,
 
-    /// Report every deviation, not just the top N
+    /// Report every deviation, not just the top N. With --stats --json: include
+    /// the wide comparison columns
     #[arg(long)]
     full: bool,
 
@@ -218,10 +233,22 @@ struct Cli {
     /// Deep dive on one feature or family
     #[arg(long, value_name = "FEATURE|FAMILY")]
     explain: Option<String>,
+
+    /// Print the author's own passages closest in subject to this file (or '-'),
+    /// to read before drafting
+    #[arg(long, value_name = "PATH")]
+    exemplars: Option<PathBuf>,
+
+    /// Number of exemplars
+    #[arg(long, value_name = "N", default_value = "3", requires = "exemplars",
+          value_parser = clap::value_parser!(u8).range(1..))]
+    n: u8,
 }
 
-/// Reads a candidate, treating "-" as stdin.
+/// Reads a candidate in any format `--ingest` accepts. Standard input ("-") and
+/// files with an unknown extension or none are plain text.
 fn read_candidate(path: &std::path::Path) -> Result<String, Error> {
+    use voice_analyzer_core::extract;
     if path.as_os_str() == "-" {
         use std::io::Read;
         let mut s = String::new();
@@ -230,11 +257,29 @@ fn read_candidate(path: &std::path::Path) -> Result<String, Error> {
             .map_err(|e| Error::Io(e, PathBuf::from("<stdin>")))?;
         return Ok(s);
     }
-    voice_analyzer_core::error::io(std::fs::read_to_string(path), path)
+    let bytes = voice_analyzer_core::error::io(std::fs::read(path), path)?;
+    // Word processor files this build cannot read get `text_of`'s advice, not
+    // a score of their markup.
+    let binary = matches!(
+        extract::ext(path).as_deref(),
+        Some("doc" | "rtf" | "docx" | "pdf")
+    );
+    if binary || extract::is_supported(path) {
+        return extract::text_of(path, &bytes);
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| Error::Unsupported(format!("{} is not valid UTF-8", path.display())))
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            // clap would exit 2, which here means "below the pass mark".
+            return ExitCode::from(if e.use_stderr() { EXIT_USAGE } else { EXIT_OK });
+        }
+    };
     match run(&cli) {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
@@ -257,6 +302,97 @@ fn filter(cli: &Cli) -> Filter {
     }
 }
 
+/// "since 2020-01-01, until 2022-12-31", or None for an unlimited window.
+fn describe_window(f: &Filter) -> Option<String> {
+    let parts: Vec<String> = [("since", &f.since), ("until", &f.until)]
+        .into_iter()
+        .filter_map(|(k, d)| d.as_ref().map(|d| format!("{k} {d}")))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// Recomputes one profile from its archive, and reports it under `label`.
+fn rebuild(
+    cli: &Cli,
+    st: &store::Store,
+    ps: &store::ProfileStore,
+    label: &str,
+) -> Result<(), Error> {
+    let changes_window = cli.all_dates || cli.since.is_some() || cli.until.is_some();
+    let window = if changes_window {
+        filter(cli)
+    } else {
+        ingest::stored_window(ps)?
+    };
+    let tagger = tagger::embedded();
+    let n = ingest::rebuild_vectors(ps, &tagger)?;
+    ingest::set_window(ps, &window)?;
+    let bg = background::Background::load(st.root())?;
+    let p = profile::rebuild_full(ps, &window, &bg, &tagger)?;
+    let cal = calibrate::recalibrate(ps, &window, &bg, cli.seed)?;
+    println!(
+        "{label}rebuilt {n} vectors under feature schema {:x} ({} documents, {} words)",
+        p.schema_version, p.doc_count, p.word_count
+    );
+    if let Some(w) = describe_window(&window) {
+        println!(
+            "  date window {}: {w} (--rebuild --all-dates removes it)",
+            if changes_window { "set" } else { "kept" }
+        );
+    }
+    println!(
+        "recalibrated: {} genuine / {} impostor points, AUC {:.3} ({})",
+        cal.main.n_genuine,
+        cal.main.n_impostor,
+        cal.main.auc,
+        cal.main.quality()
+    );
+    for (tag, c) in &cal.registers {
+        println!(
+            "  register '{tag}': {} genuine points, AUC {:.3} ({})",
+            c.n_genuine,
+            c.auc,
+            c.quality()
+        );
+    }
+    Ok(())
+}
+
+fn rebuild_all(cli: &Cli, st: &store::Store) -> Result<u8, Error> {
+    let names = st.list_profiles()?;
+    let mut failed = 0;
+    for name in &names {
+        let done = voice_analyzer_core::batch::Lock::acquire(st, name)
+            .and_then(|writer| {
+                rebuild(cli, st, &st.open_profile(name)?, &format!("{name}: "))?;
+                writer.repaired()
+            });
+        if let Err(e) = done {
+            eprintln!("{name}: {e}");
+            failed += 1;
+        }
+    }
+    println!("{} of {} profiles rebuilt", names.len() - failed, names.len());
+    Ok(if failed == 0 { EXIT_OK } else { EXIT_USAGE })
+}
+
+fn load_profile(ps: &store::ProfileStore) -> Result<profile::Profile, Error> {
+    profile::load(ps)?.ok_or_else(|| {
+        Error::Unsupported(format!("profile '{}' has nothing ingested yet", ps.name))
+    })
+}
+
+fn check_schema(p: &profile::Profile) -> Result<(), Error> {
+    let current = features::schema_version();
+    if p.schema_version != current {
+        return Err(Error::SchemaMismatch {
+            stored: p.schema_version,
+            current,
+        });
+    }
+    Ok(())
+}
+
 fn run(cli: &Cli) -> Result<u8, Error> {
     for d in [&cli.date, &cli.since, &cli.until].into_iter().flatten() {
         if !voice_analyzer_core::date::is_valid(d) {
@@ -264,6 +400,14 @@ fn run(cli: &Cli) -> Result<u8, Error> {
                 "'{d}' is not a date; expected YYYY-MM-DD"
             )));
         }
+    }
+
+    if (cli.since.is_some() || cli.until.is_some()) && !cli.rebuild && !cli.ls_corpus {
+        return Err(Error::Unsupported(
+            "--since/--until here would be ignored; a profile's date window is set with \
+             --rebuild --since/--until and then kept"
+                .into(),
+        ));
     }
 
     if cli.self_test {
@@ -311,11 +455,12 @@ fn run(cli: &Cli) -> Result<u8, Error> {
     }
 
     if let Some(name) = &cli.delete {
-        let _writer = voice_analyzer_core::batch::Lock::acquire(&st, name)?;
+        let writer = voice_analyzer_core::batch::Lock::acquire(&st, name)?;
         let ps = st.open_profile(name)?;
         let (docs, words) = ps.manifest.totals()?;
         drop(ps);
         st.delete_profile(name)?;
+        writer.repaired()?;
         println!("deleted profile '{name}' ({docs} documents, {words} words)");
         return Ok(EXIT_OK);
     }
@@ -397,8 +542,9 @@ fn run(cli: &Cli) -> Result<u8, Error> {
     // Import runs before the profile is opened: the whole point is that the
     // profile does not exist yet.
     if let Some(src) = &cli.import {
-        let _writer = voice_analyzer_core::batch::Lock::acquire(&st, &cli.profile)?;
+        let writer = voice_analyzer_core::batch::Lock::acquire(&st, &cli.profile)?;
         let n = voice_analyzer_core::bundle::import(&st, &cli.profile, src, cli.yes)?;
+        writer.repaired()?;
         println!("imported {} files into profile '{}'", n, cli.profile);
         println!("  run --rebuild if the bundle came from a different build");
         return Ok(EXIT_OK);
@@ -417,7 +563,11 @@ fn run(cli: &Cli) -> Result<u8, Error> {
         return Ok(EXIT_OK);
     }
 
-    let _writer = if !cli.dry_run
+    if cli.all {
+        return rebuild_all(cli, &st);
+    }
+
+    let writer = if !cli.dry_run
         && (!cli.ingest.is_empty()
             || cli.forget.is_some()
             || cli.rebuild
@@ -445,6 +595,17 @@ fn run(cli: &Cli) -> Result<u8, Error> {
         }
         Err(e) => return Err(e),
     };
+
+    if let Some(writer) = writer.as_ref().filter(|w| w.needs_repair() && !cli.rebuild) {
+        let window = ingest::stored_window(&ps)?;
+        let bg = background::Background::load(st.root())?;
+        let tagger = tagger::embedded();
+        ingest::rebuild_vectors(&ps, &tagger)?;
+        profile::rebuild_full(&ps, &window, &bg, &tagger)?;
+        calibrate::recalibrate(&ps, &window, &bg, cli.seed)?;
+        writer.repaired()?;
+        eprintln!("rebuilt '{}' from its archive first", ps.name);
+    }
 
     if let Some(tag) = &cli.default_register {
         if tag != "whole" && tag != "auto" {
@@ -490,11 +651,12 @@ fn run(cli: &Cli) -> Result<u8, Error> {
     }
 
     if let Some(needle) = &cli.forget {
+        let window = ingest::stored_window(&ps)?;
         let sha = ingest::forget(&ps, needle)?;
         let bg = background::Background::load(st.root())?;
         let tagger = tagger::embedded();
-        profile::rebuild_full(&ps, &filter(cli), &bg, &tagger)?;
-        calibrate::recalibrate(&ps, &filter(cli), &bg, cli.seed)?;
+        profile::rebuild_full(&ps, &window, &bg, &tagger)?;
+        calibrate::recalibrate(&ps, &window, &bg, cli.seed)?;
         println!(
             "forgot {} and rebuilt the profile",
             &sha[..16.min(sha.len())]
@@ -503,29 +665,9 @@ fn run(cli: &Cli) -> Result<u8, Error> {
     }
 
     if cli.rebuild {
-        let tagger = tagger::embedded();
-        let n = ingest::rebuild_vectors(&ps, &tagger)?;
-        let bg = background::Background::load(st.root())?;
-        let p = profile::rebuild_full(&ps, &filter(cli), &bg, &tagger)?;
-        let cal = calibrate::recalibrate(&ps, &filter(cli), &bg, cli.seed)?;
-        println!(
-            "rebuilt {n} vectors under feature schema {:x} ({} documents, {} words)",
-            p.schema_version, p.doc_count, p.word_count
-        );
-        println!(
-            "recalibrated: {} genuine / {} impostor points, AUC {:.3} ({})",
-            cal.main.n_genuine,
-            cal.main.n_impostor,
-            cal.main.auc,
-            cal.main.quality()
-        );
-        for (tag, c) in &cal.registers {
-            println!(
-                "  register '{tag}': {} genuine points, AUC {:.3} ({})",
-                c.n_genuine,
-                c.auc,
-                c.quality()
-            );
+        rebuild(cli, &st, &ps, "")?;
+        if let Some(writer) = &writer {
+            writer.repaired()?;
         }
         return Ok(EXIT_OK);
     }
@@ -548,6 +690,7 @@ fn run(cli: &Cli) -> Result<u8, Error> {
             },
         };
         let tagger = tagger::embedded();
+        let window = ingest::stored_window(&ps)?;
         let r = ingest::ingest(&ps, &tagger, &cli.ingest, &opts)?;
         let (p, cal) = if cli.dry_run {
             (profile::load(&ps)?, None)
@@ -565,17 +708,21 @@ fn run(cli: &Cli) -> Result<u8, Error> {
             // §13.4: calibration is cheap enough to always be fresh, so the
             // score is never judged against a profile that no longer exists.
             let bg = background::Background::load(st.root())?;
-            let p = profile::rebuild_full(&ps, &filter(cli), &bg, &tagger)?;
-            let cal = calibrate::recalibrate(&ps, &filter(cli), &bg, cli.seed)?;
+            let p = profile::rebuild_full(&ps, &window, &bg, &tagger)?;
+            let cal = calibrate::recalibrate(&ps, &window, &bg, cli.seed)?;
+            if let Some(w) = describe_window(&window) {
+                eprintln!(
+                    "this profile only covers documents {w}; others are archived but not used \
+                     (--rebuild --all-dates removes the limit)"
+                );
+            }
             (Some(p), Some(cal.main))
         };
         return report::ingest(&r, p.as_ref(), cal.as_ref(), cli.dry_run, cli.json);
     }
 
     if !cli.compare.is_empty() {
-        let p = profile::load(&ps)?.ok_or_else(|| {
-            Error::Unsupported(format!("profile '{}' has nothing ingested yet", ps.name))
-        })?;
+        let p = load_profile(&ps)?;
         let bg = background::Background::load(st.root())?;
         let tagger = tagger::embedded();
         let calset = calibrate::load_fresh(&ps, &bg)?;
@@ -592,7 +739,7 @@ fn run(cli: &Cli) -> Result<u8, Error> {
         let mut scored = Vec::new();
         for path in &cli.compare {
             let text = read_candidate(path)?;
-            let (chosen, selection) = choose_register(cli, &ps, &p, &text, &opts, &tagger)?;
+            let (chosen, selection) = choose_register(cli, &ps, &p, Some(&text), &opts, &tagger)?;
             let stats = chosen
                 .as_deref()
                 .and_then(|t| p.register(t))
@@ -626,57 +773,88 @@ fn run(cli: &Cli) -> Result<u8, Error> {
     }
 
     if let Some(what) = &cli.explain {
-        let p = profile::load(&ps)?.ok_or_else(|| {
-            Error::Unsupported(format!("profile '{}' has nothing ingested yet", ps.name))
-        })?;
-        let candidate = match &cli.analyze {
-            Some(path) => {
-                let text = read_candidate(path)?;
-                let bg = background::Background::load(st.root())?;
-                let tagger = tagger::embedded();
-                let opts = normalize::Options {
-                    strip_quotes: !cli.no_strip_quotes,
-                    keep_code: cli.keep_code,
-                };
-                let d = voice_analyzer_core::doc::Doc::from_raw(&text, &opts, &tagger);
-                Some((
-                    voice_analyzer_core::features::extract(&d, &tagger),
-                    bg,
-                    d.word_count,
-                ))
-            }
-            None => None,
+        let p = load_profile(&ps)?;
+        check_schema(&p)?;
+        let tagger = tagger::embedded();
+        let opts = normalize::Options {
+            strip_quotes: !cli.no_strip_quotes,
+            keep_code: cli.keep_code,
         };
-        return report::explain(&p, what, candidate.as_ref(), cli.json);
+        let text = cli.analyze.as_deref().map(read_candidate).transpose()?;
+        let (register, _) = choose_register(cli, &ps, &p, text.as_deref(), &opts, &tagger)?;
+        let candidate = text.map(|text| {
+            let d = voice_analyzer_core::doc::Doc::from_raw(&text, &opts, &tagger);
+            (features::extract(&d, &tagger), d.word_count)
+        });
+        return report::explain(
+            &p,
+            register.as_deref(),
+            what,
+            candidate.as_ref(),
+            cli.json,
+        );
+    }
+
+    if let Some(path) = &cli.exemplars {
+        let p = load_profile(&ps)?;
+        check_schema(&p)?;
+        let text = read_candidate(path)?;
+        let tagger = tagger::embedded();
+        let opts = normalize::Options {
+            strip_quotes: !cli.no_strip_quotes,
+            keep_code: cli.keep_code,
+        };
+        let (register, _) = choose_register(cli, &ps, &p, Some(&text), &opts, &tagger)?;
+        let stats = match register.as_deref().and_then(|t| p.register(t)) {
+            Some(r) => r.stats(),
+            None => p.stats(),
+        };
+        let among = Filter {
+            since: p.since.clone(),
+            until: p.until.clone(),
+            tag: register.clone(),
+            include_short: false,
+        };
+        let found = voice_analyzer_core::exemplars::find(
+            &ps,
+            &text,
+            &opts,
+            &stats,
+            &among,
+            cli.n.into(),
+            &tagger,
+        )?;
+        return report::exemplars(&p, register.as_deref(), &found, cli.json);
     }
 
     if cli.stats {
+        let Some(p) = profile::load(&ps)? else {
+            println!("profile '{}' has nothing ingested yet", ps.name);
+            return Ok(EXIT_OK);
+        };
+        check_schema(&p)?;
         let bg = background::Background::load(st.root())?;
         let cs = calibrate::load_fresh(&ps, &bg)?;
-        return report::stats(&ps, &filter(cli), cs.as_ref().map(|c| &c.main), cli.json);
+        let (register, _) = choose_register(
+            cli,
+            &ps,
+            &p,
+            None,
+            &normalize::Options::default(),
+            &tagger::embedded(),
+        )?;
+        let cal = cs.as_ref().and_then(|c| match &register {
+            Some(t) => c.registers.get(t).filter(|c| c.usable),
+            None => Some(&c.main),
+        });
+        return report::stats(&ps, &p, register.as_deref(), cal, cli.json, cli.full);
     }
 
     if let Some(path) = &cli.analyze {
-        let p = profile::load(&ps)?.ok_or_else(|| {
-            Error::Unsupported(format!("profile '{}' has nothing ingested yet", ps.name))
-        })?;
-        let current = voice_analyzer_core::features::schema_version();
-        if p.schema_version != current {
-            return Err(Error::SchemaMismatch {
-                stored: p.schema_version,
-                current,
-            });
-        }
-        let text = if path.as_os_str() == "-" {
-            use std::io::Read;
-            let mut s = String::new();
-            std::io::stdin()
-                .read_to_string(&mut s)
-                .map_err(|e| Error::Io(e, PathBuf::from("<stdin>")))?;
-            s
-        } else {
-            voice_analyzer_core::error::io(std::fs::read_to_string(path), path)?
-        };
+        // An empty profile is the far end of "below the floor", not a usage error.
+        let p = profile::load(&ps)?.ok_or(Error::BelowScoringFloor { docs: 0, words: 0 })?;
+        check_schema(&p)?;
+        let text = read_candidate(path)?;
         let bg = background::Background::load(st.root())?;
         let tagger = tagger::embedded();
         let opts = normalize::Options {
@@ -685,7 +863,7 @@ fn run(cli: &Cli) -> Result<u8, Error> {
         };
         let calset = calibrate::load_fresh(&ps, &bg)?;
 
-        let (chosen, selection) = choose_register(cli, &ps, &p, &text, &opts, &tagger)?;
+        let (chosen, selection) = choose_register(cli, &ps, &p, Some(&text), &opts, &tagger)?;
         let stats = match chosen.as_deref().and_then(|t| p.register(t)) {
             Some(r) => r.stats(),
             None => p.stats(),
@@ -744,7 +922,19 @@ fn run(cli: &Cli) -> Result<u8, Error> {
         scored.register_selection = Some(selection);
         scored.register_used = chosen.clone();
         scored.register_calibrated = own_cal;
+        if scored.distances.words == 0 {
+            scored.score = None;
+            scored.style_score = None;
+            scored.copy_penalty = None;
+            scored.passed = None;
+        }
         let cal = cal_ref.cloned();
+        let no_score = scored.score.is_none().then(|| {
+            let register_cal = chosen
+                .as_ref()
+                .and_then(|t| calset.as_ref()?.registers.get(t));
+            no_score_reason(&p, &scored, cal_ref.or(register_cal))
+        });
         // §8.7: a text that matches this profile and several others equally
         // well is not a match, it is unremarkable prose.
         let mut rivals: Vec<(String, Option<u8>)> = Vec::new();
@@ -790,13 +980,20 @@ fn run(cli: &Cli) -> Result<u8, Error> {
             rivals.push((other.clone(), r.style_score));
         }
 
-        let code = report::analyze(path, &p, &bg, cal.as_ref(), &scored, &rivals, cli.json)?;
-        if code != EXIT_OK {
-            return Ok(code);
-        }
+        report::analyze(
+            path,
+            &p,
+            &bg,
+            cal.as_ref(),
+            &scored,
+            no_score.as_deref(),
+            &rivals,
+            cli.json,
+        )?;
         return Ok(match scored.passed {
+            Some(true) => EXIT_OK,
             Some(false) => EXIT_THRESHOLD,
-            _ => EXIT_OK,
+            None => EXIT_BELOW_FLOOR,
         });
     }
 
@@ -848,11 +1045,43 @@ pub fn schema() -> u64 {
     features::schema_version()
 }
 
+/// Why a draft got no score. `cal` is the calibration that should have
+/// produced one, if it exists.
+fn no_score_reason(
+    p: &profile::Profile,
+    r: &score::Scored,
+    cal: Option<&calibrate::Calibration>,
+) -> String {
+    if r.distances.words == 0 {
+        return "the draft has no words to score".into();
+    }
+    if p.below_scoring_floor() {
+        return format!(
+            "profile holds {} documents / {} words, below the floor of 10 / 15,000",
+            p.doc_count, p.word_count
+        );
+    }
+    let notes = cal.map(|c| c.notes.join("; ")).unwrap_or_default();
+    let detail = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({notes})")
+    };
+    match &r.register_used {
+        Some(t) => format!(
+            "register '{t}' has no usable calibration of its own{detail}; add documents tagged \
+             '{t}', or score against everything with --tag whole"
+        ),
+        None if cal.is_none() => "the profile has no calibration; run --rebuild".into(),
+        None => format!("the profile's calibration is not usable{detail}"),
+    }
+}
+
 fn choose_register(
     cli: &Cli,
     ps: &store::ProfileStore,
     p: &profile::Profile,
-    text: &str,
+    text: Option<&str>,
     opts: &normalize::Options,
     tagger: &tagger::Tagger<'_>,
 ) -> Result<(Option<String>, String), Error> {
@@ -867,19 +1096,31 @@ fn choose_register(
         .unwrap_or(if cli.auto_register { "auto" } else { &default });
     let chosen = match requested {
         "whole" => None,
-        "auto" => p
-            .nearest_register(&features::extract(
+        // With no text to match, nothing is nearest: the whole profile.
+        "auto" => text.and_then(|text| {
+            p.nearest_register(&features::extract(
                 &voice_analyzer_core::doc::Doc::from_raw(text, opts, tagger),
                 tagger,
             ))
-            .map(|r| r.tag.clone()),
+            .map(|r| r.tag.clone())
+        }),
         t => {
-            if p.register(t).is_none() {
-                return Err(Error::Unsupported(format!(
+            if p.register(t).is_some() {
+                Some(t.to_string())
+            } else {
+                let mut why = format!(
                     "register '{t}' is missing or too small; choose a ready register or 'whole'"
-                )));
+                );
+                if cli.tag.is_empty() {
+                    why.push_str(" with --default-register, or --tag for one command");
+                }
+                // Reading statistics is how to find out which registers are ready.
+                if text.is_some() || !cli.tag.is_empty() {
+                    return Err(Error::Unsupported(why));
+                }
+                eprintln!("{why}; showing the whole profile");
+                None
             }
-            Some(t.to_string())
         }
     };
     let selection = format!(
@@ -891,7 +1132,9 @@ fn choose_register(
         } else {
             "profile default"
         },
-        if requested == "auto" {
+        if requested == "auto" && text.is_none() {
+            "whole (auto needs a text to match)"
+        } else if requested == "auto" {
             "nearest centroid using standardized scalar features"
         } else {
             requested

@@ -88,38 +88,19 @@ pub fn import(store: &Store, name: &str, src: &Path, overwrite: bool) -> Result<
     }
     let count = u32::from_le_bytes(data[8..12].try_into().unwrap_or_default()) as usize;
 
-    // Only the directory layout is needed, and the SQLite handle must not be
-    // held while the file is replaced: creating the profile opens a connection
-    // to a fresh empty manifest, and SQLite flushes that empty database over the
-    // imported one when the handle drops. The bundle then imports "successfully"
-    // into a profile with zero documents.
-    let dir = store.profile_dir(name);
-    for sub in ["corpus/raw", "corpus/norm", "versions"] {
-        let p = dir.join(sub);
-        io(std::fs::create_dir_all(&p), &p)?;
-    }
+    // Unpacked beside the live profile and swapped in whole, so a bad bundle
+    // changes nothing and a good one leaves no old document, cache or log behind.
+    let (stage, scratch) = crate::batch::Stage::open(store)?;
+    let dir = scratch.profile_dir(name);
 
-    let mut off = 12usize;
-    let mut written = 0usize;
+    let mut rest = &data[12..];
     for _ in 0..count {
-        if off + 4 > data.len() {
-            return Err(Error::Corrupt("bundle truncated in an entry header".into()));
-        }
-        let nlen = u32::from_le_bytes(data[off..off + 4].try_into().unwrap_or_default()) as usize;
-        off += 4;
-        if off + nlen + 8 > data.len() {
-            return Err(Error::Corrupt("bundle truncated in an entry name".into()));
-        }
-        let entry = String::from_utf8_lossy(&data[off..off + nlen]).into_owned();
-        off += nlen;
-        let dlen =
-            u64::from_le_bytes(data[off..off + 8].try_into().unwrap_or_default()) as usize;
-        off += 8;
-        if off + dlen > data.len() {
-            return Err(Error::Corrupt("bundle truncated in entry data".into()));
-        }
-        let body = &data[off..off + dlen];
-        off += dlen;
+        let nlen = take(&mut rest, 4, "an entry header")?;
+        let nlen = u32::from_le_bytes(nlen.try_into().unwrap_or_default());
+        let entry = String::from_utf8_lossy(take(&mut rest, nlen.into(), "an entry name")?);
+        let dlen = take(&mut rest, 8, "an entry header")?;
+        let dlen = u64::from_le_bytes(dlen.try_into().unwrap_or_default());
+        let body = take(&mut rest, dlen, "entry data")?;
 
         // Entry names come from a file, so they are untrusted: a bundle must not
         // be able to write outside the profile directory it claims to describe.
@@ -128,14 +109,29 @@ pub fn import(store: &Store, name: &str, src: &Path, overwrite: bool) -> Result<
                 "bundle contains an unsafe path: {entry}"
             )));
         }
-        let dest = dir.join(&entry);
+        let dest = dir.join(&*entry);
         if let Some(parent) = dest.parent() {
             io(std::fs::create_dir_all(parent), parent)?;
         }
         io(std::fs::write(&dest, body), &dest)?;
-        written += 1;
     }
-    Ok(written)
+    if !scratch.exists(name) {
+        return Err(Error::Corrupt("bundle holds no manifest".into()));
+    }
+    // Proves the manifest can be read, and closes it again before the swap.
+    scratch.open_profile(name)?.manifest.totals()?;
+    crate::batch::swap_in(store, name, stage)?;
+    Ok(count)
+}
+
+/// The next `n` bytes. Lengths come from the file, so they are checked rather
+/// than added to an offset.
+fn take<'a>(rest: &mut &'a [u8], n: u64, what: &str) -> Result<&'a [u8]> {
+    let split = usize::try_from(n).ok().and_then(|n| rest.split_at_checked(n));
+    let (head, tail) =
+        split.ok_or_else(|| Error::Corrupt(format!("bundle truncated in {what}")))?;
+    *rest = tail;
+    Ok(head)
 }
 
 #[cfg(test)]
