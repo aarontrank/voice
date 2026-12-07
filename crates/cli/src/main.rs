@@ -7,7 +7,7 @@ use clap::Parser;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use voice_analyzer_core::error::Error;
-use voice_analyzer_core::store::manifest::Filter;
+use voice_analyzer_core::store::manifest::{DocRecord, Filter};
 use voice_analyzer_core::{
     background, calibrate, features, ingest, normalize, profile, score, store, tagger,
 };
@@ -190,8 +190,8 @@ struct Cli {
     #[arg(long, value_name = "N", default_value_t = voice_analyzer_core::calibrate::DEFAULT_SEED)]
     seed: u64,
 
-    /// Rescore with a fresh seed and a different impostor draw, and report the
-    /// gap. Run this before trusting any draft (D9)
+    /// Rescore with 5 fresh seeds and impostor draws, and report whether the draft
+    /// stays on the same side of the pass mark. Run this before trusting any draft (D9)
     #[arg(long)]
     verify: bool,
 
@@ -229,6 +229,12 @@ struct Cli {
     /// Score two candidates head to head against the profile
     #[arg(long, num_args = 2, value_names = ["A", "B"])]
     compare: Vec<PathBuf>,
+
+    /// With -a or --compare: the draft is a new version of this archived document
+    /// (sha prefix or source path), so sharing its sentences is not copying. May
+    /// repeat
+    #[arg(long, value_name = "SHA|PATH", conflicts_with = "explain")]
+    revises: Vec<String>,
 
     /// Deep dive on one feature or family
     #[arg(long, value_name = "FEATURE|FAMILY")]
@@ -285,7 +291,7 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::from(match e {
-                Error::SchemaMismatch { .. } => EXIT_SCHEMA,
+                Error::SchemaMismatch { .. } | Error::Stale(_) => EXIT_SCHEMA,
                 Error::BelowScoringFloor { .. } => EXIT_BELOW_FLOOR,
                 _ => EXIT_USAGE,
             })
@@ -410,6 +416,10 @@ fn run(cli: &Cli) -> Result<u8, Error> {
         ));
     }
 
+    if !cli.revises.is_empty() && cli.analyze.is_none() && cli.compare.is_empty() {
+        return Err(Error::Unsupported("--revises goes with -a or --compare".into()));
+    }
+
     if cli.self_test {
         let report = voice_analyzer_core::selftest::run();
         for c in &report.checks {
@@ -478,64 +488,47 @@ fn run(cli: &Cli) -> Result<u8, Error> {
         .as_ref()
         .or(cli.add_background.as_ref())
     {
-        let adding = cli.add_background.is_some();
-        let tagger = tagger::embedded();
         let texts = background::read_dir_texts(dir)?;
         if texts.is_empty() {
             return Err(Error::Unsupported(format!(
-                "no .txt or .md files under {}",
+                "no readable documents under {}",
                 dir.display()
             )));
         }
-        let n_new = texts.len();
-        let built = background::vectors_from_texts(texts, &tagger);
-        let (mut vectors, mut words, skipped) = (built.vectors, built.words, built.skipped);
-
-        if adding {
-            if let Ok(existing) = background::Background::load(st.root()) {
-                if !existing.is_bootstrap {
-                    let mut merged = existing.impostors;
-                    for i in 0..vectors.rows() {
-                        if let Some(r) = vectors.row(i) {
-                            let r = r.to_vec();
-                            merged.push(&r);
-                        }
-                    }
-                    words += existing.stats.words;
-                    vectors = merged;
-                }
-            }
+        // The shipped background is never added to: it is replaced.
+        let old = match cli.add_background {
+            Some(_) => Some(background::Background::load(st.root())?).filter(|b| !b.is_bootstrap),
+            None => None,
+        };
+        if old.as_ref().is_some_and(|b| b.windows.meta.is_empty()) {
+            return Err(Error::Stale(
+                "your background was built before passages were kept and cannot be added to; run \
+                 --build-background on all of its files"
+                    .into(),
+            ));
         }
-
-        let mut stats = background::build(
-            &dir.display().to_string(),
-            0, // Directory inputs carry no verified author identities.
-            words,
-            &vectors,
-        );
-        let mut common: Vec<(String, u32)> = built
-            .phrases
-            .iter()
-            .filter(|(p, c)| **c >= 20 && p.split(' ').count() <= 2)
-            .map(|(p, c)| (p.clone(), *c))
-            .collect();
-        common.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        common.truncate(1500);
-        stats.common = common;
-        let table = voice_analyzer_core::phrases::PhraseTable::build(
-            &built.phrases,
-            built.phrase_total,
-            built.docs,
-            3,
-            60_000,
-        );
-        background::save(st.root(), &stats, &vectors, &table)?;
-        println!(
-            "{} background from {} files ({} skipped below the length floor)",
-            if adding { "extended" } else { "built" },
-            n_new,
-            skipped
-        );
+        let mut source = dir.display().to_string();
+        if let Some(old) = &old {
+            source = format!("{} + {source}", old.stats.source);
+        }
+        let (bg, skipped) =
+            background::from_texts(&source, &texts, old.as_ref(), &tagger::embedded());
+        if skipped == texts.len() {
+            return Err(Error::Unsupported(format!(
+                "every document under {} is shorter than {} words",
+                dir.display(),
+                ingest::MIN_WORDS
+            )));
+        }
+        background::save(st.root(), &bg)?;
+        if !cli.json {
+            println!(
+                "{} background from {} files ({skipped} skipped below the length floor)\n\
+                 run --rebuild --all now: profiles are calibrated against the background\n",
+                if old.is_some() { "extended" } else { "built" },
+                texts.len(),
+            );
+        }
         return report::background_stats(&st, cli.json);
     }
 
@@ -730,12 +723,15 @@ fn run(cli: &Cli) -> Result<u8, Error> {
             strip_quotes: !cli.no_strip_quotes,
             keep_code: cli.keep_code,
         };
-        let vindex = voice_analyzer_core::verbatim::Index::load(&ps.dir.join("verbatim.bin"));
+        let (vindex, revised) = copying_check(cli, &ps, &p, &tagger)?;
         let guards = score::Guards {
             verbatim: &vindex,
             idiolect: &p.idiolect,
             self_overlap_p95: p.verbatim_self_overlap_p95,
         };
+        for d in &revised {
+            eprintln!("revising {} '{}'", &d.sha[..10], d.title);
+        }
         let mut scored = Vec::new();
         for path in &cli.compare {
             let text = read_candidate(path)?;
@@ -745,10 +741,7 @@ fn run(cli: &Cli) -> Result<u8, Error> {
                 .and_then(|t| p.register(t))
                 .map(|r| r.stats())
                 .unwrap_or_else(|| p.stats());
-            let cal = calset.as_ref().and_then(|cs| {
-                let (c, own) = cs.for_register(chosen.as_deref());
-                (chosen.is_none() || own).then_some(c)
-            });
+            let cal = own_calibration(calset.as_ref(), chosen.as_deref());
             let mut r = score::score_document(
                 &text,
                 &opts,
@@ -782,10 +775,25 @@ fn run(cli: &Cli) -> Result<u8, Error> {
         };
         let text = cli.analyze.as_deref().map(read_candidate).transpose()?;
         let (register, _) = choose_register(cli, &ps, &p, text.as_deref(), &opts, &tagger)?;
-        let candidate = text.map(|text| {
-            let d = voice_analyzer_core::doc::Doc::from_raw(&text, &opts, &tagger);
-            (features::extract(&d, &tagger), d.word_count)
-        });
+        let candidate = match text {
+            Some(text) => {
+                let d = voice_analyzer_core::doc::Doc::from_raw(&text, &opts, &tagger);
+                let calset =
+                    calibrate::load_fresh(&ps, &background::Background::load(st.root())?)?;
+                let whole = match register.as_deref().and_then(|t| p.register(t)) {
+                    Some(r) => r.stats(),
+                    None => p.stats(),
+                };
+                let cal = own_calibration(calset.as_ref(), register.as_deref());
+                Some(report::Draft {
+                    vector: features::extract(&d, &tagger),
+                    words: d.word_count,
+                    length_matched: cal.is_some_and(|c| !c.by_length.is_empty()),
+                    author: cal.map_or(whole.clone(), |c| c.stats_at(d.word_count, &whole)),
+                })
+            }
+            None => None,
+        };
         return report::explain(
             &p,
             register.as_deref(),
@@ -868,13 +876,7 @@ fn run(cli: &Cli) -> Result<u8, Error> {
             Some(r) => r.stats(),
             None => p.stats(),
         };
-        let (cal_ref, own_cal) = match &calset {
-            Some(cs) => {
-                let (c, own) = cs.for_register(chosen.as_deref());
-                ((chosen.is_none() || own).then_some(c), own)
-            }
-            None => (None, false),
-        };
+        let cal_ref = own_calibration(calset.as_ref(), chosen.as_deref());
         // D9: the agent loop gets full disclosure. Withholding deviations buys a
         // speed bump against an adversary that is working on the user's behalf,
         // at the cost of every honest iteration.
@@ -883,7 +885,7 @@ fn run(cli: &Cli) -> Result<u8, Error> {
         } else {
             cli.top
         };
-        let vindex = voice_analyzer_core::verbatim::Index::load(&ps.dir.join("verbatim.bin"));
+        let (vindex, revised) = copying_check(cli, &ps, &p, &tagger)?;
         let guards = score::Guards {
             verbatim: &vindex,
             idiolect: &p.idiolect,
@@ -921,7 +923,7 @@ fn run(cli: &Cli) -> Result<u8, Error> {
         };
         scored.register_selection = Some(selection);
         scored.register_used = chosen.clone();
-        scored.register_calibrated = own_cal;
+        scored.register_calibrated = chosen.is_some() && cal_ref.is_some();
         if scored.distances.words == 0 {
             scored.score = None;
             scored.style_score = None;
@@ -947,13 +949,7 @@ fn run(cli: &Cli) -> Result<u8, Error> {
                 continue;
             };
             let ocal = calibrate::load_fresh(&ops, &bg)?;
-            let (oc, _) = match &ocal {
-                Some(cs) => {
-                    let (c, own) = cs.for_register(chosen.as_deref());
-                    ((chosen.is_none() || own).then_some(c), own)
-                }
-                None => (None, false),
-            };
+            let oc = own_calibration(ocal.as_ref(), chosen.as_deref());
             let other_stats = match chosen.as_deref() {
                 Some(t) => match op.register(t) {
                     Some(r) => r.stats(),
@@ -987,6 +983,7 @@ fn run(cli: &Cli) -> Result<u8, Error> {
             cal.as_ref(),
             &scored,
             no_score.as_deref(),
+            &revised,
             &rivals,
             cli.json,
         )?;
@@ -1043,6 +1040,44 @@ fn uninstall(cli: &Cli) -> Result<u8, Error> {
 /// diagnostics; also proves the two crates agree on the schema.
 pub fn schema() -> u64 {
     features::schema_version()
+}
+
+/// The calibration of the whole profile or of one register, never another's.
+fn own_calibration<'a>(
+    set: Option<&'a calibrate::CalibrationSet>,
+    register: Option<&str>,
+) -> Option<&'a calibrate::Calibration> {
+    let (c, own) = set?.for_register(register);
+    (register.is_none() || own).then_some(c)
+}
+
+/// What a draft is checked for copying from, and the archived documents that
+/// --revises leaves out of it.
+fn copying_check(
+    cli: &Cli,
+    ps: &store::ProfileStore,
+    p: &profile::Profile,
+    tagger: &tagger::Tagger<'_>,
+) -> Result<(voice_analyzer_core::verbatim::Index, Vec<DocRecord>), Error> {
+    if cli.revises.is_empty() {
+        let stored = voice_analyzer_core::verbatim::Index::load(&ps.dir.join("verbatim.bin"));
+        return Ok((stored, Vec::new()));
+    }
+    let revised = cli.revises.iter().map(|r| ingest::find(ps, r)).collect::<Result<Vec<_>, _>>()?;
+    let mut docs = ps.manifest.list(&Filter {
+        since: p.since.clone(),
+        until: p.until.clone(),
+        ..Default::default()
+    })?;
+    docs.retain(|d| !revised.iter().any(|r| r.sha == d.sha));
+    let index = profile::copying_index(ps, &docs, tagger).map_err(|e| match e {
+        Error::Io(..) => Error::Unsupported(format!(
+            "--revises reads the archived writing, and some is missing ({e}). A profile keeps it \
+             only when exported with --with-corpus"
+        )),
+        e => e,
+    })?;
+    Ok((index, revised))
 }
 
 /// Why a draft got no score. `cal` is the calibration that should have

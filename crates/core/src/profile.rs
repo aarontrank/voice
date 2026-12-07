@@ -53,6 +53,9 @@ pub struct Profile {
     /// Documents that share over half their long runs with one other document.
     #[serde(default)]
     pub near_duplicates: usize,
+    /// The same documents by sha, in sets of near-duplicates of one another.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub near_duplicate_sets: Vec<Vec<String>>,
     /// Sub-profiles for tags with enough behind them to be worth conditioning on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub registers: Vec<Register>,
@@ -90,7 +93,7 @@ pub struct TagSummary {
     pub tag: String,
     pub docs: usize,
     pub words: u64,
-    /// §7.3: a register needs enough behind it to be worth conditioning on.
+    /// Enough for a score of its own.
     pub register_ready: bool,
 }
 
@@ -253,6 +256,7 @@ impl Profile {
             idiolect: Default::default(),
             verbatim_self_overlap_p95: 0.0,
             near_duplicates: 0,
+            near_duplicate_sets: Vec::new(),
             registers: Vec::new(),
         }
     }
@@ -285,12 +289,11 @@ pub fn rebuild(store: &ProfileStore, filter: &Filter) -> Result<Profile> {
         crate::features::schema_version(),
         N_FEATURES,
     )?;
-    let tags = store
-        .manifest
-        .tag_counts()?
+    let (min_docs, min_words) = crate::calibrate::REGISTER_FLOOR;
+    let tags = crate::store::manifest::tag_counts(&docs)
         .into_iter()
-        .map(|(tag, docs, words)| TagSummary {
-            register_ready: docs >= 5 && words >= 5_000,
+        .map(|(tag, (docs, words))| TagSummary {
+            register_ready: docs >= min_docs && words >= min_words,
             tag,
             docs,
             words,
@@ -329,6 +332,20 @@ pub fn rebuild(store: &ProfileStore, filter: &Filter) -> Result<Profile> {
     Ok(p)
 }
 
+/// The word runs of `docs`, for the copying check.
+pub fn copying_index(
+    store: &ProfileStore,
+    docs: &[DocRecord],
+    tagger: &crate::tagger::Tagger<'_>,
+) -> Result<crate::verbatim::Index> {
+    let mut index = crate::verbatim::Index::default();
+    for d in docs {
+        index.add(&crate::parsed_cache::load(store, d, tagger)?);
+    }
+    index.finish();
+    Ok(index)
+}
+
 /// Rebuilds the profile plus the artifacts that need the corpus text rather
 /// than the vectors: the idiolect tables (§6.8) and the verbatim index (§10.3).
 pub fn rebuild_full(
@@ -340,15 +357,15 @@ pub fn rebuild_full(
     let mut p = rebuild(store, filter)?;
     p.idiolect = crate::idiolect::build_filtered(store, bg, tagger, filter)?;
 
-    let mut index = crate::verbatim::Index::default();
-    for d in store.manifest.list(filter)? {
-        index.add(&crate::parsed_cache::load(store, &d, tagger)?);
-    }
-    index.finish();
+    let docs = store.manifest.list(filter)?;
+    let index = copying_index(store, &docs, tagger)?;
     let mut overlaps = index.self_overlaps();
     overlaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     p.verbatim_self_overlap_p95 = percentile(&overlaps, 0.95);
-    p.near_duplicates = index.near_duplicate_count();
+    let sets = index.near_duplicate_sets();
+    p.near_duplicates = sets.iter().map(Vec::len).sum();
+    let shas = |set: &Vec<usize>| set.iter().map(|i| docs[*i].sha.clone()).collect();
+    p.near_duplicate_sets = sets.iter().map(shas).collect();
     index.save(&store.dir.join("verbatim.bin"))?;
 
     let path = store.profile_path();
@@ -413,6 +430,7 @@ mod tests {
             idiolect: Default::default(),
             verbatim_self_overlap_p95: 0.0,
             near_duplicates: 0,
+            near_duplicate_sets: Vec::new(),
             registers: Vec::new(),
         };
         assert!(mk(3, 3_000).below_scoring_floor());

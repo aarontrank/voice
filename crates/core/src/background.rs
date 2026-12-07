@@ -7,6 +7,7 @@
 //! is why `--background-stats` reports against explicit adequacy targets rather
 //! than leaving the user to guess.
 
+use crate::calibrate::windows::{spread, LENGTHS};
 use crate::error::{io, Error, Result};
 use crate::features;
 use crate::store::vectors::Vectors;
@@ -21,6 +22,8 @@ pub struct BackgroundStats {
     pub schema_version: u64,
     pub source: String,
     pub built_at: String,
+    /// Documents by people. They are the first rows of the impostor pool; machine
+    /// drafts follow them.
     pub docs: usize,
     pub words: u64,
     /// How many distinct authors the source is believed to contain. §7.4 puts
@@ -60,6 +63,45 @@ pub struct WindowMeta {
 }
 
 impl Windows {
+    fn push(&mut self, meta: WindowMeta, vector: &[f32]) {
+        self.meta.push(meta);
+        self.vectors.push(vector);
+    }
+
+    /// Takes over the passages of `other` that `keep` accepts, renumbering their
+    /// sources by `shift`.
+    fn append(&mut self, other: &Windows, shift: usize, mut keep: impl FnMut(&WindowMeta) -> bool) {
+        for (i, m) in other.meta.iter().enumerate().filter(|(_, m)| keep(m)) {
+            if let Some(v) = other.vectors.row(i) {
+                let source = m.source + shift as u32;
+                self.push(WindowMeta { source, ..*m }, v);
+            }
+        }
+    }
+
+    fn count(&self, length: usize) -> usize {
+        self.meta.iter().filter(|m| m.length as usize == length).count()
+    }
+
+    /// At most `want(length)` passages of each length, as evenly from all
+    /// `sources` as they allow.
+    fn thinned(&self, sources: usize, want: impl Fn(usize) -> usize) -> Windows {
+        let mut out = Windows::empty();
+        for length in LENGTHS {
+            let mut room = vec![0; sources];
+            let of_length = |m: &WindowMeta| m.length as usize == length;
+            self.meta.iter().filter(|m| of_length(m)).for_each(|m| room[m.source as usize] += 1);
+            let mut take = spread(&room, want(length));
+            out.append(self, 0, |m| {
+                let left = &mut take[m.source as usize];
+                let keep = of_length(m) && *left > 0;
+                *left -= keep as usize;
+                keep
+            });
+        }
+        out
+    }
+
     pub fn empty() -> Windows {
         Windows {
             meta: Vec::new(),
@@ -106,6 +148,14 @@ fn phrases_path(root: &Path) -> PathBuf {
     root.join("background").join("phrases.bin")
 }
 
+fn windows_path(root: &Path) -> PathBuf {
+    root.join("background").join("windows.bin")
+}
+
+fn window_meta_path(root: &Path) -> PathBuf {
+    root.join("background").join("windows.json")
+}
+
 impl Background {
     pub fn new(
         stats: BackgroundStats,
@@ -132,23 +182,32 @@ impl Background {
             let stats: BackgroundStats = serde_json::from_str(&text)?;
             let current = features::schema_version();
             if stats.schema_version != current {
-                return Err(Error::SchemaMismatch {
-                    stored: stats.schema_version,
-                    current,
-                });
+                return Err(Error::Stale(
+                    "your background was built by another version of this tool; run \
+                     --build-background again on all of its files, then --rebuild --all"
+                        .into(),
+                ));
             }
             let impostors = Vectors::load(&impostors_path(root), current, features::N_FEATURES)?;
             let phrases = std::fs::read(phrases_path(root))
                 .ok()
                 .and_then(|b| crate::phrases::PhraseTable::from_bytes(&b))
                 .unwrap_or_default();
-            return Ok(Background::new(
-                stats,
-                impostors,
-                Windows::empty(),
-                phrases,
-                false,
-            ));
+            let mut windows = Windows::empty();
+            let mp = window_meta_path(root);
+            if mp.exists() {
+                windows.meta = serde_json::from_slice(&io(std::fs::read(&mp), &mp)?)?;
+                windows.vectors =
+                    Vectors::load(&windows_path(root), current, features::N_FEATURES)?;
+            }
+            if impostors.rows() < stats.docs || windows.meta.len() != windows.vectors.rows() {
+                return Err(Error::Stale(
+                    "your background was only partly saved; run --build-background again on all \
+                     of its files"
+                        .into(),
+                ));
+            }
+            return Ok(Background::new(stats, impostors, windows, phrases, false));
         }
         Self::bootstrap()
     }
@@ -160,10 +219,9 @@ impl Background {
         stats.authors = 0;
         let current = features::schema_version();
         if stats.schema_version != current {
-            return Err(Error::SchemaMismatch {
-                stored: stats.schema_version,
-                current,
-            });
+            return Err(Error::Stale(
+                "this binary was compiled with an outdated background; run install.sh again".into(),
+            ));
         }
         let impostors = Vectors::from_bytes(BOOTSTRAP_IMPOSTORS, current, features::N_FEATURES)?;
         let phrases =
@@ -309,22 +367,88 @@ pub fn build(source: &str, authors: usize, words: u64, vectors: &Vectors) -> Bac
     }
 }
 
-pub fn save(
-    root: &Path,
-    stats: &BackgroundStats,
-    impostors: &Vectors,
-    phrases: &crate::phrases::PhraseTable,
-) -> Result<()> {
+pub fn save(root: &Path, bg: &Background) -> Result<()> {
     let dir = root.join("background");
     io(std::fs::create_dir_all(&dir), &dir)?;
-    let sp = stats_path(root);
-    io(
-        std::fs::write(&sp, serde_json::to_string_pretty(stats)?),
-        &sp,
-    )?;
-    impostors.save(&impostors_path(root))?;
+    bg.impostors.save(&impostors_path(root))?;
+    bg.windows.vectors.save(&windows_path(root))?;
+    let mp = window_meta_path(root);
+    io(std::fs::write(&mp, serde_json::to_vec(&bg.windows.meta)?), &mp)?;
     let pp = phrases_path(root);
-    io(std::fs::write(&pp, phrases.to_bytes()), &pp)
+    io(std::fs::write(&pp, bg.phrases.to_bytes()), &pp)?;
+    let sp = stats_path(root);
+    io(std::fs::write(&sp, serde_json::to_string_pretty(&bg.stats)?), &sp)
+}
+
+/// Builds a background from one text per document, on top of `old` if given.
+/// Also returns how many texts were too short to use.
+pub fn from_texts(
+    source: &str,
+    texts: &[String],
+    old: Option<&Background>,
+    tagger: &crate::tagger::Tagger<'_>,
+) -> (Background, usize) {
+    let built = vectors_from_texts(texts.iter().cloned(), tagger);
+    let mut pool = Vectors::new(features::schema_version(), features::N_FEATURES);
+    let mut people = Windows::empty();
+    let mut words = built.words;
+    let mut phrases = crate::phrases::PhraseTable::default();
+    let mut common: Vec<String> = Vec::new();
+    if let Some(old) = old {
+        (0..old.stats.docs).filter_map(|r| old.impostors.row(r)).for_each(|v| _ = pool.push(v));
+        people.append(&old.windows, 0, |m| (m.source as usize) < old.stats.docs);
+        words += old.stats.words;
+        phrases = old.phrases.clone();
+        common.extend(old.stats.common.iter().map(|(p, _)| p.clone()));
+    }
+    let rows = |v: &Vectors| (0..v.rows()).filter_map(|r| v.row(r).map(<[f32]>::to_vec)).collect();
+    let new: Vec<Vec<f32>> = rows(&built.vectors);
+    new.iter().for_each(|v| _ = pool.push(v));
+    let docs = pool.rows();
+    let cut = windows_from_texts(texts, PER_LENGTH, tagger);
+    // As many of the new ones as their documents are of the corpus, or more where
+    // the old ones leave room.
+    let cut = cut.thinned(new.len(), |length| {
+        (PER_LENGTH * new.len() / docs.max(1)).max(PER_LENGTH - people.count(length))
+    });
+    let mut people = people.thinned(docs, |length| PER_LENGTH - cut.count(length));
+    people.append(&cut, docs - new.len(), |_| true);
+
+    // Drafts stay out of the phrases, which are about how people write.
+    let drafts = machine_drafts();
+    let drafted: Vec<Vec<f32>> = rows(&vectors_from_texts(drafts.clone(), tagger).vectors);
+    let copies = spread(&vec![MACHINE_DRAFT_COPIES; drafted.len()], docs / 3);
+    let mut sources: Vec<u32> = (0..docs as u32).collect();
+    for (i, (v, n)) in drafted.iter().zip(copies).enumerate() {
+        for _ in 0..n {
+            pool.push(v);
+            sources.push((docs + i) as u32);
+        }
+    }
+    // In the same proportion at every length, so that no pass mark is set by
+    // machine drafts alone.
+    let copied = pool.rows() - docs;
+    let drafted = windows_from_texts(&drafts, PER_LENGTH, tagger)
+        .thinned(drafted.len(), |length| people.count(length) * copied / docs.max(1));
+    people.append(&drafted, docs, |_| true);
+
+    let phrases = phrases.plus(&built.phrases, built.phrase_total, built.docs, 3, 60_000);
+    // Longer phrases are too specific to be things "everyone writes".
+    common.extend(built.phrases.into_keys().filter(|p| p.split(' ').count() <= 2));
+    common.sort();
+    common.dedup();
+    let counted = common.into_iter().map(|p| (phrases.count(&p), p));
+    let mut common: Vec<(String, u32)> =
+        counted.filter(|(c, _)| *c >= 20).map(|(c, p)| (p, c)).collect();
+    common.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    common.truncate(1500);
+
+    // Neither treebanks nor directories say who wrote what.
+    let mut stats = build(source, 0, words, &pool);
+    stats.docs = docs;
+    stats.sources = sources;
+    stats.common = common;
+    (Background::new(stats, pool, people, phrases, false), built.skipped)
 }
 
 /// Extracts vectors for a set of documents. Documents below the ingest floor are
@@ -374,8 +498,8 @@ pub fn vectors_from_texts<I: IntoIterator<Item = String>>(
     }
 }
 
-/// How often each machine draft is counted in a background, so that a few dozen
-/// weigh enough beside hundreds of documents by people.
+/// How often a machine draft may be counted in a background, so that a few dozen
+/// make up a quarter of the comparison texts beside hundreds by people.
 pub const MACHINE_DRAFT_COPIES: usize = 4;
 
 /// Generic prose by a language model: the usual alternative to an author's own
@@ -386,12 +510,17 @@ pub fn machine_drafts() -> Vec<String> {
     drafts.map(|d| d.trim().to_string()).collect()
 }
 
-/// Cuts the passages calibration compares against, spread evenly over the
+/// Passages of each length by people in a background.
+const PER_LENGTH: usize = 200;
+
+/// Cuts up to `per_length` passages of each length, spread evenly over the
 /// documents `vectors_from_texts` keeps. A passage's source is its document's row.
-pub fn windows_from_texts(texts: &[String], tagger: &crate::tagger::Tagger<'_>) -> Windows {
-    use crate::calibrate::windows::{spread, LENGTHS};
+fn windows_from_texts(
+    texts: &[String],
+    per_length: usize,
+    tagger: &crate::tagger::Tagger<'_>,
+) -> Windows {
     use crate::doc::Doc;
-    const PER_LENGTH: usize = 200;
 
     let opts = crate::normalize::Options::default();
     let kept: Vec<(&String, usize)> = texts
@@ -402,7 +531,7 @@ pub fn windows_from_texts(texts: &[String], tagger: &crate::tagger::Tagger<'_>) 
         .collect();
     let counts = LENGTHS.map(|length| {
         let room: Vec<usize> = kept.iter().map(|(_, words)| words / length).collect();
-        spread(&room, PER_LENGTH)
+        spread(&room, per_length)
     });
     let cut: Vec<(WindowMeta, Vec<f32>)> = kept
         .par_iter()
@@ -432,8 +561,7 @@ pub fn windows_from_texts(texts: &[String], tagger: &crate::tagger::Tagger<'_>) 
         .collect();
     let mut windows = Windows::empty();
     for (meta, v) in cut {
-        windows.meta.push(meta);
-        windows.vectors.push(&v);
+        windows.push(meta, &v);
     }
     windows
 }
@@ -479,6 +607,31 @@ mod tests {
         assert!(!drafts.iter().any(|d| d.contains("=====") || d.contains("separator line")));
     }
 
+    fn texts(n: usize, words: usize, tag: &str) -> Vec<String> {
+        let sentence = |d: usize, i: usize| format!("The {tag} walked to town {d} and back {i}. ");
+        (0..n).map(|d| (0..words / 9).map(|i| sentence(d, i)).collect()).collect()
+    }
+
+    fn passages(bg: &Background, length: u32, from: usize, to: usize) -> usize {
+        let of = |m: &&WindowMeta| m.length == length && (from..to).contains(&(m.source as usize));
+        bg.windows.meta.iter().filter(of).count()
+    }
+
+    #[cfg(feature = "embedded-model")]
+    #[test]
+    fn passages_keep_the_proportions_of_the_corpus() {
+        let tagger = crate::tagger::embedded();
+        let (bg, _) = from_texts("a", &texts(210, 300, "baker"), None, &tagger);
+        assert_eq!((passages(&bg, 200, 0, 210), passages(&bg, 400, 0, 210)), (200, 0));
+        assert_eq!(passages(&bg, 400, 210, 999), 0, "no length is judged by machine drafts alone");
+        let drafts = passages(&bg, 200, 210, 999);
+        assert!((40..=67).contains(&drafts), "{drafts}");
+
+        let (bg, _) = from_texts("b", &texts(70, 1200, "sailor"), Some(&bg), &tagger);
+        assert_eq!((passages(&bg, 200, 0, 210), passages(&bg, 200, 210, 280)), (150, 50));
+        assert_eq!(passages(&bg, 400, 210, 280), 140, "the only ones this long");
+    }
+
     #[cfg(feature = "embedded-background")]
     #[test]
     fn the_shipped_background_counts_each_machine_draft_four_times_as_one_source() {
@@ -491,7 +644,7 @@ mod tests {
         let drafts: Vec<usize> = copies.values().copied().filter(|n| *n > 1).collect();
         assert!(drafts.len() >= 40, "only {} drafts", drafts.len());
         assert!(drafts.iter().all(|n| *n == MACHINE_DRAFT_COPIES));
-        assert_eq!(bg.stats.docs, copies.len());
+        assert_eq!(bg.stats.docs + drafts.len(), copies.len());
         assert!(bg.windows.meta.iter().all(|m| copies.contains_key(&m.source)));
         let drafted = |m: &&WindowMeta| m.length == 100 && copies[&m.source] > 1;
         assert!(bg.windows.meta.iter().filter(drafted).count() > 20);

@@ -333,37 +333,45 @@ pub fn rebuild_vectors(store: &ProfileStore, tagger: &Tagger<'_>) -> Result<usiz
     Ok(vectors.rows())
 }
 
-/// Removes a document and compacts the matrix so row indices stay dense.
-pub fn forget(store: &ProfileStore, needle: &str) -> Result<String> {
-    let matches = store.manifest.resolve(needle)?;
-    match matches.len() {
-        0 => Err(Error::Unsupported(format!(
-            "no archived document matches '{needle}'"
-        ))),
-        1 => {
-            let sha = &matches[0];
-            let rec = store
-                .manifest
-                .get(sha)?
-                .ok_or_else(|| Error::Corrupt("manifest lost a row mid-operation".into()))?;
-            let mut vectors = Vectors::load(
-                &store.vectors_path(),
-                features::schema_version(),
-                features::N_FEATURES,
-            )?;
-            if rec.row >= 0 {
-                let mapping = vectors.compact(&[rec.row as usize]);
-                store.forget(sha, &rec.ext)?;
-                store.manifest.remap_rows(&mapping)?;
-                vectors.save(&store.vectors_path())?;
-            } else {
-                store.forget(sha, &rec.ext)?;
-            }
-            Ok(sha.clone())
+/// The one archived document that a sha prefix or source path names.
+pub fn find(store: &ProfileStore, needle: &str) -> Result<DocRecord> {
+    let mut matches = store.manifest.resolve(needle)?;
+    if matches.is_empty() {
+        // A batch stores absolute paths, whatever was typed.
+        if let Ok(full) = std::fs::canonicalize(needle) {
+            matches = store.manifest.resolve(&full.to_string_lossy())?;
         }
-        _ => Err(Error::Unsupported(format!(
-            "'{needle}' matches {} documents; use a longer sha prefix",
-            matches.len()
+    }
+    match &matches[..] {
+        [] => Err(Error::Unsupported(format!(
+            "no archived document matches '{needle}'; --ls-corpus lists them"
+        ))),
+        [sha] => store
+            .manifest
+            .get(sha)?
+            .ok_or_else(|| Error::Corrupt("manifest lost a row mid-operation".into())),
+        many => Err(Error::Unsupported(format!(
+            "'{needle}' matches {} documents; name one by a longer sha prefix (--ls-corpus)",
+            many.len()
         ))),
     }
+}
+
+/// Removes a document and compacts the matrix so row indices stay dense.
+pub fn forget(store: &ProfileStore, needle: &str) -> Result<String> {
+    let rec = find(store, needle)?;
+    let mut vectors = Vectors::load(
+        &store.vectors_path(),
+        features::schema_version(),
+        features::N_FEATURES,
+    )?;
+    if rec.row >= 0 {
+        let mapping = vectors.compact(&[rec.row as usize]);
+        store.forget(&rec.sha, &rec.ext)?;
+        store.manifest.remap_rows(&mapping)?;
+        vectors.save(&store.vectors_path())?;
+    } else {
+        store.forget(&rec.sha, &rec.ext)?;
+    }
+    Ok(rec.sha)
 }

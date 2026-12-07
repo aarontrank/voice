@@ -278,20 +278,6 @@ impl Manifest {
         Ok((docs as usize, words.unwrap_or(0) as u64))
     }
 
-    pub fn tag_counts(&self) -> Result<Vec<(String, usize, u64)>> {
-        let docs = self.list(&Filter::default())?;
-        let mut map: std::collections::BTreeMap<String, (usize, u64)> =
-            std::collections::BTreeMap::new();
-        for d in docs {
-            for t in d.tags {
-                let e = map.entry(t).or_insert((0, 0));
-                e.0 += 1;
-                e.1 += d.words;
-            }
-        }
-        Ok(map.into_iter().map(|(k, (c, w))| (k, c, w)).collect())
-    }
-
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
@@ -308,6 +294,19 @@ impl Manifest {
             None => Ok(None),
         }
     }
+}
+
+/// Documents and words under each tag.
+pub fn tag_counts(docs: &[DocRecord]) -> std::collections::BTreeMap<String, (usize, u64)> {
+    let mut map = std::collections::BTreeMap::new();
+    for d in docs {
+        for t in &d.tags {
+            let e = map.entry(t.clone()).or_insert((0, 0));
+            e.0 += 1;
+            e.1 += d.words;
+        }
+    }
+    map
 }
 
 #[cfg(test)]

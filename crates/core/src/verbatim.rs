@@ -13,7 +13,7 @@ use crate::doc::Doc;
 use crate::error::{io, Result};
 use crate::tagger::hash::Fnv;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 /// Long enough that a shared run is copying rather than coincidence. Common
@@ -146,13 +146,14 @@ impl Index {
         self.clusters = near_duplicates(&self.pending);
     }
 
-    /// How many indexed documents are near-duplicates of another.
-    pub fn near_duplicate_count(&self) -> usize {
-        let mut sizes: HashMap<usize, usize> = HashMap::new();
-        for c in &self.clusters {
-            *sizes.entry(*c).or_default() += 1;
+    /// The documents that are near-duplicates of each other, as positions in the
+    /// order they were added.
+    pub fn near_duplicate_sets(&self) -> Vec<Vec<usize>> {
+        let mut sets: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (i, c) in self.clusters.iter().enumerate() {
+            sets.entry(*c).or_default().push(i);
         }
-        sizes.values().filter(|n| **n > 1).sum()
+        sets.into_values().filter(|s| s.len() > 1).collect()
     }
 
     /// The share of each indexed document's long runs that also appear in

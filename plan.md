@@ -430,6 +430,8 @@ between people who write in the same context — a team, a family, coworkers.
 The background corpus never leaves the machine and is never included in `--export`.
 
 ### 7.5 Calibration (built on ingest, refreshed on `--rebuild`)
+*Now done once per draft length, on passages rather than whole documents (D20, D21).*
+
 1. **Genuine distribution**: leave-one-out. For each doc *d*, rebuild the profile without
    *d*, score *d* against it → set `S_in`. (Chunk-level LOO too, so short-input scoring is
    calibrated separately from full-document scoring.)
@@ -556,7 +558,7 @@ Flooring on the author's own scale alone is not enough. An author who has *never
 passive voice has both mean and sd of zero on that feature; dividing by their own spread
 divides by epsilon, and a perfectly ordinary passive rate reported as **43 million sigmas** —
 a number nobody can act on, which also crowds every genuine finding out of the deviation
-table. The floor is therefore `max(author_sd, 0.25 x background_sd, epsilon)`: when the
+table. The denominator is therefore `hypot(author_sd, 0.25 x background_sd)` (D22): when the
 author's own evidence is a flat zero, the right question is how surprising the rate is *for
 anyone*, and the background sd answers exactly that. Aggregate per family (robust mean of |t_f|),
 then across families with configurable weights:
@@ -573,21 +575,10 @@ then across families with configurable weights:
 | Lexical richness (6.1) | 0.08 | 10 |
 | Structure (6.6) | 0.02 | 7 |
 
-**Weights are fixed defaults for all profiles** (D7). They live in `config.toml` and are
-overridable by hand, but the tool does not fit them per person in v1. The table above is the
+**Weights are fixed for all profiles** (D20; fitting them, D19, was tried and retired). The table above is the
 M3 set, revised from the plan's original: it had to cover the families that actually exist
 (structure, char-grams and POS-grams were absent from the first draft) and to drop idiolect,
 which lands in M7.
-
-The case for fitting is real — what identifies one person (punctuation) isn't what identifies
-another (rhythm), so one weight vector is optimal for nobody. But the size of that gain is
-unmeasured, and fitting introduces **score drift**: re-fit as the corpus grows and the same
-draft scores 78 today and 71 next month with no edit, because the yardstick moved. For a tool
-built around an iterative revise loop, a moving yardstick is corrosive. Fixed weights are
-therefore the v1 default, and M7 runs the experiment (§14) to decide with data whether
-fitting earns its complexity. If adopted, it comes with shrinkage toward defaults, a ≥20-doc
-floor, re-fitting only on explicit `--rebuild`, and a `weights_version` stamped into every
-result so no two scores are ever silently produced by different yardsticks.
 
 This scorer produces the **per-feature deviation table** that drives the whole adversarial loop.
 
@@ -611,7 +602,7 @@ Aaron than like 25 random other writers?"* — rather than an abstract distance.
 ### 8.4 Fusion and the final number
 ```
 raw = [ delta_cos, deviation_score, score_C ]
-p   = sigmoid( w · raw + b )          # Platt coefficients from calibration.json
+p   = sigmoid( a * mean(scaled raw) + b )   # equal weights, one fit per length (D20, D21)
 score = round(100 * p)
 ```
 
@@ -778,6 +769,9 @@ is derived from the profile's own LOO variance rather than a fixed constant, sin
 profiles legitimately move more between draws. Verdicts: `holds`, `soft` (gap within 2× LOO
 sd — treat as provisional), `overfit`.
 
+*Changed since: that tolerance was so wide it could not fail. `--verify` now redraws five times
+and asks whether the draft stays on the same side of the pass mark, give or take 3 points.*
+
 ### 10.3 Anti-gaming (Goodhart defenses)
 Optimizing against a metric corrupts the metric. Mitigations, all on by default:
 
@@ -785,7 +779,7 @@ Optimizing against a metric corrupts the metric. Mitigations, all on by default:
    every round, so there is no fixed target to overfit. This is the primary defense; the
    others are supporting.
 2. **Verbatim-overlap penalty** — any 8+ word n-gram shared with the corpus is flagged;
-   overlap above 2% caps the score at 60 with flag `verbatim_copying`. Reproducing the
+   overlap above 2% (more for authors who repeat themselves, never above 20%: D24) caps the score at 60. Reproducing the
    author's sentences is not matching their voice.
 3. **Degenerate-text guards** — keyword stuffing of signature phrases, unnatural sentence-length
    sawtoothing, and punctuation spamming are detected as *over*-shoots (`direction: overused`)
@@ -1131,9 +1125,11 @@ Decisions worth settling before the first commit, so they don't get relitigated 
   - Score by candidate length: 100 / 250 / 500 / 1,000 / 5,000 words, to set the honest
     minimum and validate the confidence bands.
   - Calibration check: of texts scored 80, ~80% should genuinely be same-author.
-  - **Fixed vs. per-profile weights** (D7): same ROC harness, run with default weights and
+  - **Fixed vs. per-profile weights** (D7, D19; both retired): same ROC harness, run with default weights and
     with per-profile fitted weights, fitted on training data only and measured on held-out
     books.
+
+*The README has the current figures. These are kept for the decisions they led to.*
 
 **M7 measured results** (`tools/validate`, six authors — Austen, Dickens, Doyle, Melville,
 Twain, Wilde — each trained on one book and tested on a different one, so topic and character
@@ -1154,7 +1150,7 @@ Two findings, both of which changed the design:
    AUC — noise, which is what closed the question the first time. With six authors and a
    period-matched background it is **+0.037 mean**, reaching +0.095 for Melville and +0.079 for
    Twain. That is a real effect, and it was invisible until the background stopped distorting
-   every distance. Fitting is now implemented (D19).
+   every distance. Fitting was implemented (D19), and later retired (D20).
 
 The pooled 0.885 sits under §14's 0.95 target. Part of that is the register finding below;
 part is that these are 19th-century novels scored against a background this tool was not built
@@ -1235,15 +1231,21 @@ it can proceed in parallel with M1–M2 and be ready when the scorer needs it.
 | D4 | **Background corpus built locally from modern prose** (§7.4) | Removes the pre-1929 distortion a redistributable corpus would have forced. Highest-leverage input in the tool |
 | D5 | **Data in `~/.voice_analyzer/`**, respecting `$XDG_DATA_HOME` if set | Visible and easy to back up — it holds irreplaceable personal writing |
 | D6 | **macOS arm64 is the target platform**; Linux incidental, Windows out of scope | §12 |
-| D7 | ~~Fixed family weights in v1~~ — **superseded by D19.** The M7 experiment ran and measured a real gain, so fitting was adopted | The process worked as intended: ship the simple thing, measure, then decide. Note that the first run of the experiment said "noise" and was wrong, because the background corpus was wrong (§14) |
+| D7 | ~~Fixed family weights in v1~~ — **retired.** D19 replaced it with fitted weights and was itself retired by D20. Weights are fixed again, as part of D20 | See D20 |
 | D8 | **No holdout below 100 docs**; above it, a 15% slice tests calibration honesty only — never withheld from the centroid | LOO is the right technique for small corpora; the holdout is a quality-reporting tool, not a Goodhart defense (§7.6, §10.3) |
 | D9 | **Full disclosure to the agent** (`--full` by default in JSON); overfitting handled by `--verify` rescoring with a fresh seed, not by secrecy | The adversary is your own agent, so the risk is self-deception, not attack. Detect gaming instead of trying to prevent it (§10.2, §10.3) |
-| D10 | **Default threshold derived per profile** — the 25th percentile of the LOO genuine distribution, not a constant | A fixed bar is punishing on weak profiles and trivial on strong ones; "as good a match as the author's weaker work" is defensible and self-calibrating (§8.6) |
+| D10 | **Default threshold derived per profile** — the 25th percentile of the LOO genuine distribution, not a constant. Taken per draft length since D21 | A fixed bar is punishing on weak profiles and trivial on strong ones; "as good a match as the author's weaker work" is defensible and self-calibrating (§8.6) |
 | D11 | **No score below ~10 docs** — diagnostic-only mode, exit 3, never a fabricated number | Below the floor the calibration fit is undefined, not merely noisy; the deviation table needs no calibration and stays useful (§7.8) |
+| D20 | **The three scorers count equally**, each scaled by its spread within the two populations, followed by a two-parameter logistic with a positive slope | The three are strongly correlated, so a free fit gave some of them the wrong sign and a draft could score higher by moving away from the author. A property test now holds that closer never scores lower |
+| D21 | **Calibration is matched to length.** The author's and other people's passages of 100, 200, 400, 800 and 1,600 words each get a fit, a pass mark and feature ranges; a draft interpolates between them. A whole work is held out: a book group, or a set of near-duplicates | Short text is noisier, and judging it by whole documents read noise as deviation. Public set, 100 to 1,600 words: the author's own unseen text passed .005–.30 of the time before and .35–.54 after; features wrongly flagged on it fell from .37–.12 to .05–.08 |
+| D22 | **A column's background sd has a floor** (the 10th percentile of its family) **and z is clipped at 3.** Deviations divide by the author's sd combined with a quarter of the background's | One "thence" moved a foreign draft from 0 to 67 in a test. Spread measured inside one book misses how an author shifts between books: adding the quarter took wrongly flagged features at 1,600 words from .105 to .077 |
+| D23 | **Generic machine drafts are in every background**: 48 in the repository, each counted up to four times, making up to a quarter of the comparison texts. They stay out of the phrase table | The usual alternative to an author's own draft is a machine one, and the treebanks hold nothing like it. It costs some ranking among people: on the period background AUC is .842 .797 .863 .876 .909 with drafts and .869 .818 .880 .890 .919 without. It is not an AI detector |
+| D24 | **The copying limit never exceeds 20%**, and near-duplicate documents do not raise it. `--revises` leaves a named document out of the check | Nine near-duplicates could raise the author-relative limit to 95%, which switched the check off |
+| D25 | **Only deviations of at least 2 sigma become instructions**, at most five, never a feature that is only a measurement. A missing phrase needs 3 expected uses at the draft's length | Nearly every draft, the author's own included, used to get a full list of things to fix. On unseen own text it is now about two |
 | D12 | **No semantic/embedding family**; topical relevance serves priming only, via BM25 retrieval | Embeddings measure subject, not voice — including them would reward on-topic drafts and look like validation. Also removes the ONNX dependency and the last non-`llm` network path (§6.9) |
-| D19 | **Per-profile family weights are fitted after all**, at 20+ documents, shrunk 50% toward the defaults | Measured +0.037 AUC on held-out books once the background stopped distorting distances — reversing the M7-scheduled decision in D7, which had been made against data too weak to see the effect (§14) |
+| D19 | ~~Per-profile family weights are fitted at 20+ documents~~ — **retired by D20** | The logistic was fitted on distances under the default weights while scoring used the fitted ones, so the two measured different things. With that fixed and length matched, fitting gave no consistent gain |
 | D18 | **Platt target correction, not just a ridge penalty** | Perfect separation is the common case for a distinctive author; without it posteriors saturate at 0/1 and D10's pass mark becomes 100, rejecting every genuine draft (§7.5) |
-| D17 | **Author-relative deviations are floored against the background sd**, not just the author's own scale | An author with zero variance on a feature otherwise divides by epsilon and reports millions of sigmas, burying every real finding (§8.2) |
+| D17 | **Author-relative deviations are floored against the background sd**, not just the author's own scale. D22 adds a quarter of the background sd to the author's instead of using it as a minimum | An author with zero variance on a feature otherwise divides by epsilon and reports millions of sigmas, burying every real finding (§8.2) |
 | D16 | **Wide blocks are hashed into fixed buckets**, not derived per corpus (768 char-gram, 256 POS-bigram) | A corpus-derived vocabulary makes profiles incomparable and drifts as the corpus grows. Collisions are harmless in the families that feed Delta rather than the deviation table (§6.3) |
 | D15 | **`vectors.bin` is read, not mmap'd**; the manifest owns the sha → row mapping | At this corpus size mmap buys nothing and costs `forbid(unsafe_code)`; the format is unchanged so it can be revisited (§4) |
 | D14 | **Tagger accuracy is ~95%, not ~97%** — accepted rather than chased | 405k tokens is all the PTB-tagged English available; other treebanks use incompatible tag sets. Systematic tagger bias cancels between corpus and candidate, so the shortfall costs less than the number suggests (§6.4, §13.2) |
@@ -1253,9 +1255,9 @@ it can proceed in parallel with M1–M2 and be ready when the scorer needs it.
 
 None. Every question raised during planning is resolved in the table above.
 
-The two decisions most worth revisiting once real data exists, both scheduled rather than
-open: the **D7 weight-fitting experiment** (M7) and the **D11 scoring floor**, which M4
-replaces with a measured value rather than the reasoned placeholder it currently holds.
+The decision most worth revisiting once real data exists is the **D11 scoring floor**, which is
+reasoned rather than measured. The biggest known lever on accuracy is a background built from
+writing that resembles the author's (D4).
 
 One finding is recorded but unaddressed: **a profile built from one register does not
 transfer to another.** In validation, Wilde trained on *De Profundis* (a confessional prison
@@ -1315,7 +1317,7 @@ first thing to re-examine.
   2% of shared 8-word runs. That assumes every writer reuses their own phrasing equally, and
   they do not — someone with stock formulations would be flagged for copying themselves
   forever. The cap is now `max(2%, author's own 95th-percentile self-overlap x 1.5)`, computed
-  from how often the corpus's own long runs recur across its own documents.
+  from how often the corpus's own long runs recur across its own documents, up to 20% (D24).
 - **`set -euo pipefail` turns a missing directory into a silent exit.** `uninstall.sh --purge`
   quietly did nothing on an archive holding a config file but no profiles yet: `find` on the
   absent directory returned non-zero, `pipefail` propagated it, and `-e` ended the script
@@ -1327,7 +1329,7 @@ first thing to re-examine.
   reasons from score-versus-threshold when a score exists, falling back to distances only when
   there is none.
 - **Redundant features double-count a habit.** `apostrophe_per_1k` was numerically identical
-  to `contraction_rate` — the same clitics counted twice — which under D7's fixed family
+  to `contraction_rate` — the same clitics counted twice — which under fixed family
   weights silently doubles that dimension's influence. It now measures possessives, via the
   POS tag rather than by counting apostrophes. Worth watching for as §6.8 adds more features:
   two features that correlate at 1.0 are one feature with twice the weight.

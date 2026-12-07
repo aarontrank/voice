@@ -35,7 +35,7 @@ const MIN_IMPOSTOR: usize = 30;
 const SUMMARY_WORDS: usize = 400;
 /// D11: what a corpus, and one register of it, must hold before it is scored.
 const FLOOR: (usize, u64) = (10, 15_000);
-const REGISTER_FLOOR: (usize, u64) = (8, 5_000);
+pub const REGISTER_FLOOR: (usize, u64) = (8, 5_000);
 pub const DEFAULT_SEED: u64 = 20_260_827;
 
 /// Precomputed column sums, so excluding one document costs O(features) rather
@@ -435,21 +435,36 @@ fn quantile(xs: &[f64], p: f64) -> f64 {
     percentile(&sorted, p)
 }
 
+/// Documents of one work share its group, or are near-duplicates of each other.
+#[derive(Clone)]
+struct Work {
+    /// The document's own sha when no group was given.
+    group: String,
+    /// The document's own sha when it has no near-duplicates.
+    text: String,
+}
+
+impl Work {
+    fn same(&self, other: &Work) -> bool {
+        self.group == other.group || self.text == other.text
+    }
+}
+
 /// The documents one calibration covers, with the passages cut from them.
 struct Corpus {
     docs: Vec<DocRecord>,
-    /// The work each document belongs to; its own sha when that is not known.
-    works: Vec<String>,
+    works: Vec<Work>,
     own: Vec<windows::Own>,
 }
 
 /// The documents whose passages must not be judged by statistics that include
 /// them: the whole work when there are enough works to spare one, so that a
 /// passage is not recognized by its characters and setting.
-fn left_out(works: &[String], doc: usize) -> Vec<usize> {
-    let distinct: std::collections::BTreeSet<&String> = works.iter().collect();
-    let same: Vec<usize> = (0..works.len()).filter(|j| works[*j] == works[doc]).collect();
-    if distinct.len() >= 3 && works.len() - same.len() >= 5 {
+fn left_out(works: &[Work], doc: usize) -> Vec<usize> {
+    let (same, rest): (Vec<usize>, Vec<usize>) =
+        (0..works.len()).partition(|j| works[*j].same(&works[doc]));
+    let several = rest.iter().any(|j| !works[*j].same(&works[rest[0]]));
+    if several && rest.len() >= 5 {
         same
     } else {
         vec![doc]
@@ -663,7 +678,7 @@ pub fn save(store: &ProfileStore, set: &CalibrationSet) -> Result<()> {
 pub fn fingerprint(store: &ProfileStore, bg: &Background) -> Result<String> {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(b"voice-model-inputs-v3");
+    h.update(b"voice-model-inputs-v4");
     let mut profile: serde_json::Value = serde_json::from_slice(&crate::error::io(
         std::fs::read(store.profile_path()),
         &store.profile_path(),
@@ -705,14 +720,20 @@ pub fn fingerprint(store: &ProfileStore, bg: &Background) -> Result<String> {
     }
     Ok(format!("{:x}", h.finalize()))
 }
+
+fn stale(store: &ProfileStore) -> crate::error::Error {
+    crate::error::Error::Stale(format!(
+        "the calibration of profile '{}' is out of date: its corpus, the background or this tool \
+         has changed since; run --rebuild (or --rebuild --all for every profile)",
+        store.name
+    ))
+}
+
 pub fn load_fresh(store: &ProfileStore, bg: &Background) -> Result<Option<CalibrationSet>> {
     let set = load(store)?;
     if let Some(s) = &set {
         if s.input_fingerprint != fingerprint(store, bg)? {
-            return Err(crate::error::Error::Unsupported(
-                "calibration is stale or predates input fingerprints; run --rebuild before scoring"
-                    .into(),
-            ));
+            return Err(stale(store));
         }
     }
     Ok(set)
@@ -726,7 +747,7 @@ pub fn load(store: &ProfileStore) -> Result<Option<CalibrationSet>> {
     let s = crate::error::io(std::fs::read_to_string(&p), &p)?;
     match serde_json::from_str::<CalibrationSet>(&s) {
         Ok(set) => Ok(Some(set)),
-        Err(e) => {
+        Err(_) => {
             // Registers (§7.3) wrapped the stored calibration in a set. The
             // feature-schema guard in §4 covers vectors, not this file, so a
             // profile written before that change would otherwise fail to load
@@ -739,7 +760,7 @@ pub fn load(store: &ProfileStore) -> Result<Option<CalibrationSet>> {
                     input_fingerprint: String::new(),
                     registers: Default::default(),
                 })),
-                Err(_) => Err(e.into()),
+                Err(_) => Err(stale(store)),
             }
         }
     }
@@ -759,10 +780,18 @@ mod tests {
 
     #[test]
     fn a_whole_work_is_left_out_when_there_are_works_to_spare() {
-        let works = |s: &str| s.chars().map(String::from).collect::<Vec<_>>();
+        let works = |s: &str| {
+            let each = s.chars().enumerate();
+            let work = |(i, c): (usize, char)| Work { group: c.into(), text: i.to_string() };
+            each.map(work).collect::<Vec<_>>()
+        };
         assert_eq!(left_out(&works("aaabbbcc"), 1), [0, 1, 2]);
         assert_eq!(left_out(&works("aaaabbbb"), 1), [1], "only two works");
         assert_eq!(left_out(&works("aaaabcd"), 1), [1], "too little would remain");
+        let mut revised = works("aabbccdd");
+        revised[6].text = revised[0].text.clone();
+        assert_eq!(left_out(&revised, 0), [0, 1, 6], "a near-duplicate filed elsewhere");
+        assert_eq!(left_out(&revised, 1), [0, 1]);
     }
 
     /// `gap` is how much closer the author is than strangers are.
@@ -863,6 +892,7 @@ pub fn recalibrate(
     // that a draft meets the draws its pass mark was set with.
     let rounds = Rounds::new(background, seed);
     let tagger = crate::tagger::embedded();
+    let duplicates = crate::profile::load(store)?.map_or(Vec::new(), |p| p.near_duplicate_sets);
     let mut main = None;
     let mut registers = std::collections::BTreeMap::new();
     for (tag, docs) in sets {
@@ -878,7 +908,11 @@ pub fn recalibrate(
         let mut works = Vec::new();
         for d in &docs {
             let group = store.manifest.meta(&format!("group:{}", d.sha))?;
-            works.push(group.filter(|g| !g.trim().is_empty()).unwrap_or(d.sha.clone()));
+            let text = duplicates.iter().find(|set| set.contains(&d.sha)).map(|set| &set[0]);
+            works.push(Work {
+                group: group.filter(|g| !g.trim().is_empty()).unwrap_or(d.sha.clone()),
+                text: text.unwrap_or(&d.sha).clone(),
+            });
         }
         let own = windows::cut(store, &docs, &vectors, &tagger)?;
         let corpus = Corpus { docs, works, own };

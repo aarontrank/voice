@@ -70,18 +70,24 @@ impl PhraseTable {
     /// absent from the table is treated as near-zero expectation, which is
     /// exactly right for keyness — it is what makes it a signature.
     pub fn build(counts: &HashMap<String, u32>, total: u64, docs: u32, min_count: u32, cap: usize) -> PhraseTable {
-        let mut kept: Vec<(u64, u32)> = counts
-            .iter()
-            .filter(|(_, c)| **c >= min_count)
-            .map(|(p, c)| (hash_phrase(p), *c))
-            .collect();
+        PhraseTable::default().plus(counts, total, docs, min_count, cap)
+    }
+
+    /// This table with more writing counted in. What it pruned earlier stays lost,
+    /// so a phrase that was rare in both halves can be a use or two short.
+    pub fn plus(&self, counts: &HashMap<String, u32>, total: u64, docs: u32, min_count: u32, cap: usize) -> PhraseTable {
+        let mut sums: HashMap<u64, u32> =
+            self.keys.iter().copied().zip(self.counts.iter().copied()).collect();
+        for (p, c) in counts {
+            *sums.entry(hash_phrase(p)).or_insert(0) += c;
+        }
+        let mut kept: Vec<(u64, u32)> = sums.into_iter().filter(|(_, c)| *c >= min_count).collect();
         kept.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         kept.truncate(cap);
         kept.sort_by_key(|(h, _)| *h);
-        kept.dedup_by_key(|(h, _)| *h);
         PhraseTable {
-            total,
-            docs,
+            total: self.total + total,
+            docs: self.docs + docs,
             keys: kept.iter().map(|(h, _)| *h).collect(),
             counts: kept.iter().map(|(_, c)| *c).collect(),
         }

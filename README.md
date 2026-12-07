@@ -1,375 +1,206 @@
 # voice_analyzer
 
-Learns a person's writing voice from a corpus of their work, then scores new writing
-0–100 on how likely it is to have come from that voice — with a ranked, actionable list
-of what to change.
+Learns a person's writing voice from a corpus of their work, then scores new writing 0–100
+on how closely it matches, and says what to change. It is built so that an AI agent can
+measure its own drafts and revise until they match. Everything runs locally; the tool makes
+no network requests.
 
-Built so an AI agent can measure its own drafts against a body of work and revise until
-it matches. Everything runs locally; the tool makes no network requests.
-
-Real output, on a draft with one off-voice paragraph spliced into otherwise
-characteristic writing:
+A passage of *Tom Sawyer*, scored against a profile of *Huckleberry Finn* (shortened):
 
 ```
-$ voice_analyzer -p aaron -a draft.md --verify
+$ voice_analyzer -p twain -a tom.txt --verify
 
-SCORE  95/100   confidence: high
-       95% interval 51..92 across passages
-       pass mark 96 — not reached
+SCORE  69/100   confidence: high
+       pass mark 96 for 519 words — not reached
 
-VERIFY  reseeded score 95 (+0), tolerance +/-3
-        HOLDS — the match survived a different sampling of the metric
+VERIFY  5 redraws of the uncapped style score; the one that disagrees most: 70 (+1)
+        HOLDS — every redraw agrees with the first score
 
 DO THIS FIRST
-  1. Too many nouns built from verbs (-tion, -ment, -ity). Turn them back into verbs:
-     'the implementation of X' becomes 'implementing X'. (18 too many in a document
-     this length)
-  2. Sentence lengths swing more than the author's. Even out the extremes — fewer very
-     long sentences next to very short ones. (0.82 versus the author's 0.65)
-  3. The author refers to people and things with pronouns far more than this.
-     Impersonal prose reads as a different writer. (8 too few in a document this length)
+  1. Rewrite passive constructions as active. Name who did the thing. (13 fewer per 1,000
+     words, about 7 in a draft this long)
+  2. Sentence lengths swing more than the author's. Even out the extremes: fewer very long
+     sentences next to very short ones. (1.3 here; the author averages 0.82)
 
 PASSAGE HEAT MAP
-      0-142   █████████·  92  Entry 2
-     71-213   █████████·  90  I keep circling this.
-    142-296   ░░········  20  We shipped it.                            <- weakest
-    219-356   ▓▓▓▓▓▓····  64  Furthermore, the evaluation of these outcomes should be
-    287-431   █████████·  94  It took a week to admit the obvious thing.
-
-Within 1 point of the pass mark. One or two targeted edits from the ranked list should
-close it -- change one dimension at a time so you can see which moved the score.
+     85-252   ··········   0  The crowd filed up the aisles : the aged and needy  <- weakest
+    252-382   █████████·  92  He always brought his mother to church , and was the pride
+    355-494   █████████·  93  The choir always tittered and whispered all through service .
 ```
 
-Note the confidence interval: the document scores 95 overall, but its passages range
-51–92. That spread is the spliced paragraph, and the heat map locates it exactly.
-
----
-
-## Table of contents
-
-- [What it does](#what-it-does)
-- [Install](#install)
-- [Getting started](#getting-started)
-- [How scoring works](#how-scoring-works)
-- [The revision loop](#the-revision-loop)
-- [Command reference](#command-reference)
-- [How well does it work](#how-well-does-it-work)
-- [Architecture](#architecture)
-- [Development](#development)
-- [Licensing](#licensing)
-
----
-
-## What it does
-
-Three things:
-
-1. **Ingest** — archives your writing, content-addressed, and extracts ~1,400 stylometric
-   features per document. `.txt`, `.md`, `.html`, `.docx` and `.pdf` are read directly.
-2. **Profile** — aggregates those into a voice profile, including *how much you vary*,
-   which is what makes any later deviation interpretable.
-3. **Analyze** — scores new writing against the profile and says specifically what to
-   change.
-
-It answers one question: *does this match this person's writing?* It is not a plagiarism
-detector, not an AI-text detector, and not a judge of quality.
-
-### What it measures
-
-Nine families, 1,389 columns per document. Every value is a rate, so documents of
-different lengths are directly comparable.
-
-| Family | What it captures |
-|---|---|
-| **Rhythm** | Sentence length, its spread, burstiness, the long-then-short snap |
-| **Function words** | 247 fixed words — the topic-independent backbone of authorship attribution |
-| **Punctuation** | Comma, dash, semicolon rates; Oxford comma preference; glyph habits |
-| **Character n-grams** | 768 hashed 3/4/5-gram buckets; robust across topics |
-| **Syntax** | POS rates, passive voice, nominalization, subordination, sentence openers |
-| **Discourse** | Hedging vs. assertion, transitions, conversational openers, pronoun use |
-| **POS grams** | 49 tag rates plus 256 hashed bigram buckets |
-| **Lexical** | MTLD, Yule's K, Latinate rate, syllable counts |
-| **Structure** | Headings, lists, code and link density |
-
-Plus **idiolect** at the report layer: the phrases you reach for constantly, and the ones
-everyone else uses that you never do.
-
----
+Same author, different narrator: the tool matches a *voice*, not an identity. It is not a
+plagiarism detector, an AI-text detector, or a judge of quality.
 
 ## Install
 
-Requires a Rust toolchain (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`).
+Needs a Rust toolchain (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`).
 
 ```bash
-./install.sh
+./install.sh                    # --prefix DIR, --no-skill, --symlink (for development)
+voice_analyzer --rebuild --all  # after every update
+./uninstall.sh                  # leaves your archive alone; --purge deletes it
 ```
 
-Builds release, symlinks `~/.local/bin/voice_analyzer`, creates `~/.voice_analyzer/`,
-installs the Claude Code skill, and runs a 14-check self-test. It asks before touching
-your shell profile.
-
-The symlink means a later `cargo build --release` takes effect with no reinstall.
-
-```bash
-./install.sh --prefix /usr/local --copy --no-skill   # alternatives
-./uninstall.sh                                        # leaves your archive alone
-./uninstall.sh --purge                                # deletes it, after confirmation
-```
-
----
+The installer builds the program, copies it to `~/.local/bin`, installs the Claude Code
+skill and runs a self-test. Your writing is kept in `~/.voice_analyzer/`.
 
 ## Getting started
 
-### 1. Build a background corpus first
+**1. Add your writing, tagged by register.**
 
-This is the highest-leverage step and it isn't close. Every score is z-scored against a
-reference sample of how people write in general. The corpus shipped with the tool is a
-580-document bootstrap; replacing it with a well-matched one measured **+0.13 AUC** in
-validation — a larger effect than anything else in the tool.
+```bash
+voice_analyzer -p me -i ~/writing/essays --recursive --tag essay
+voice_analyzer -p me -i ~/mail/sent      --recursive --tag email
+```
+
+Reads `.txt`, `.md`, `.html`, `.docx` and `.pdf`. Adding the same file twice does nothing.
+Quoted replies and block quotes are left out, and so are headings, tables and code blocks.
+
+Tags matter. People write differently in an email and an essay, and a profile of one does
+not recognise the other. `--default-register essay` sets what drafts are compared with;
+`--tag email` overrides it for one command.
+
+**2. Check what you have:** `voice_analyzer -p me --stats`
+
+| | For any score | Worth trusting |
+|---|---|---|
+| Whole profile | 10 documents and 15,000 words | 20 documents and 50,000 words |
+| One register | 8 documents and 5,000 words | |
+
+An AUC under 0.8 means the profile does not reliably tell you from other people. If near-duplicates
+are listed (drafts of one piece, say), keep one of each set and `--forget` the rest.
+
+**3. Use it.**
+
+```bash
+voice_analyzer -p me --exemplars notes.md          # your passages on the same subject
+voice_analyzer -p me -a draft.md                   # score, and what to fix
+voice_analyzer -p me -a draft.md --verify          # before trusting a pass
+voice_analyzer -p me -a post-v2.md --revises post.md   # a piece already added
+voice_analyzer -p me -a draft.md --against ben     # you, or just competent prose?
+```
+
+Or ask Claude Code to write something in your voice; the skill runs the loop.
+
+**4. For better scores, build your own background.** Every score compares a draft with how
+other people write. The shipped background is 579 documents of mostly modern web text. One
+that resembles what you write is the biggest improvement left (see the table below).
 
 ```bash
 voice_analyzer --build-background ~/reading/
-voice_analyzer --background-stats
+voice_analyzer --rebuild --all
 ```
 
-Point it at saved articles, newsletters, books, exported blogs — modern prose by *many
-different people*. Targets: 200+ documents, 2M+ words, and **20+ distinct authors**, which
-matters more than word count.
+Use writing by many *other* people: 200+ documents, 2M+ words, 20+ authors. Each file counts
+as one document, so split books into chapters. `--add-background DIR` adds new files later.
 
-### 2. Ingest your writing, tagged by register
+## Reading a result
 
-```bash
-voice_analyzer -p aaron -i ~/writing/essays --recursive --tag essay
-voice_analyzer -p aaron -i ~/mail/sent      --recursive --tag email
-```
+**The pass mark depends on length.** It is the score that 75% of your own passages of that
+length reach. `--stats` lists it for 100 to 1,600 words.
 
-Tag as you go. Registers are not optional polish: a profile trained on one register scored
-its *own author* in another at AUC 0.601, barely above chance. In practice, a short note
-scored 67 against its own register and 0 against the essay register of the same profile.
+**Exit codes**
 
-Re-ingesting is safe — documents are content-addressed, so the same file twice is a no-op.
-Quoted replies and block quotes are stripped by default; leave that alone for mail
-archives, or you will train the profile on everyone you have ever corresponded with.
-
-### 3. Check what you have
-
-```bash
-voice_analyzer -p aaron --stats
-```
-
-Read three things:
-
-- **adequacy** — below 10 documents / 15,000 words there is no score at all, only
-  diagnostics. The tool refuses rather than inventing a number.
-- **REGISTERS** — each needs 5 documents / 5,000 words to be usable.
-- **CALIBRATION** — AUC under 0.8 means the profile does not reliably separate you from
-  other people, and scores are indicative only.
-
-Target for a profile worth trusting: **20+ documents, 50,000+ words, 2+ registers.**
-
-### 4. Use it
-
-```bash
-voice_analyzer -p aaron -a draft.md               # score and what to fix
-voice_analyzer -p aaron -a draft.md --verify      # before trusting any draft
-voice_analyzer -p aaron -a draft.md --against ben # is it you, or just competent prose?
-voice_analyzer -p aaron --explain rhythm          # your own habits, in detail
-```
-
-Or ask Claude Code to write something in your voice — the skill is installed and drives
-the loop itself.
-
----
-
-## How scoring works
-
-`style_score` is an uncapped 0–100 model score fitted against the training corpus and
-reference documents. It is not a validated probability of authorship. `score` retains
-the copying cap for draft acceptance; `copy_penalty` reports the point reduction.
-Author comparisons and reseeded verification use `style_score` consistently.
-`passage_mean_ci95` describes the bootstrap mean of overlapping passage scores;
-it is not a confidence interval for the whole-document score. The old `ci95` field is null.
-
-Three independent scorers, fused:
-
-**A. Burrows's Delta** — function-word and character-n-gram rates, expressed in background
-standard deviations on both sides before comparison. That is what makes it topic-robust: it
-asks how unusual the author and the candidate each are *relative to writing in general*.
-
-**B. Profile-normalized deviation** — every feature measured in units of *the author's own*
-variation. An author who varies wildly should not be flagged for varying. This is the
-scorer that produces the deviation table.
-
-**C. Impostor verification** — 250 rounds, each resampling 40% of features and 25 random
-other writers, counting how often the candidate is closer to the author than to any of
-them. Because the feature subset moves every round, there is no fixed target to overfit —
-this is the primary defense against gaming the metric.
-
-Those three go through a logistic fit trained on two populations: the author's own
-documents scored leave-one-out, and background documents scored against the full profile.
-That fit maps distances to model scores. Its reliability depends on corpus composition;
-leave-one-chapter-out calibration is not independent-book validation.
-
-### Why there is a floor
-
-Below ~10 documents the logistic fit has too few genuine points to be defined at all — not
-imprecise, *undefined*. The tool emits the deviation table (which needs only per-feature
-means) and exits 3 without a score. A number people will quote is worse than an error.
-
-### Anti-gaming
-
-Optimizing against a metric corrupts it, and here the "adversary" is your own agent working
-on your behalf — so the real risk is self-deception, not attack.
-
-- **Randomized feature subsets** — no fixed target (the primary defense).
-- **`--verify`** — rescores with a fresh seed and a different impostor draw. A match that
-  survives resampling is stable under that perturbation; this does not establish authorship.
-  Verification reports uncapped scores and whether both draws met the style threshold.
-- **Verbatim-overlap cap** — copying the author's sentences moves every metric at once, so
-  high overlap caps the score. The threshold is derived from how much the author repeats
-  *themselves* across their own documents, not a constant.
-- **Symmetric overshoot** — being 3σ *above* the author's em-dash rate is penalized exactly
-  like being below. Phrase-stuffing is detected and reported as pastiche.
-- **Full disclosure** — the tool does *not* hide its weights. An agent holding the binary
-  can recover them by probing anyway; secrecy would cost every honest iteration and buy a
-  speed bump. Detection beats concealment.
-
----
-
-## The revision loop
-
-```
-1. Prime from `--stats` — read the voice profile before drafting, not after
-2. Draft, then: voice_analyzer -p NAME -a draft.md --json
-3. exit 2 → fix the worst passage, then next_actions one or two at a time; repeat
-4. exit 0 → voice_analyzer -p NAME -a draft.md --verify    ← required
-5. Check verdict, threshold_holds, and copying diagnostics; reseed stability alone is not acceptance
-```
-
-Exit codes: `0` pass · `1` usage/IO · `2` below threshold · `3` profile too small ·
-`4` stored data predates a change (run `--rebuild`).
-
-The JSON is the contract. Act on `next_actions` first, then `passages` (find the lowest and
-rewrite it), then `top_deviations` in order of `|z|`. Do not optimize the score directly —
-optimize the deviations and the score follows.
-
-**Rules that matter:** fix rhythm before vocabulary; change one or two dimensions per pass
-or they trade off invisibly; never insert signature phrases mechanically; stop at the pass
-mark or when `loop_advice` says the remaining gap is inside the author's own variation.
-Chasing 100 is the failure mode.
-
----
-
-## Command reference
-
-### Actions
-| Flag | Meaning |
+| Code | Meaning |
 |---|---|
-| `-i, --ingest PATH...` | Ingest files or directories |
-| `-a, --analyze PATH` | Score a file (`-` reads stdin) |
-| `-p, --profile NAME` | Profile to use (env `VOICE_PROFILE`) |
-| `--list` / `--stats` / `--ls-corpus` | Inspect |
-| `--create` / `--delete NAME --yes` | Manage profiles |
-| `--forget PATH\|SHA` | Remove one archived document |
-| `--rebuild` | Recompute everything from the archive |
-| `--export FILE.vaprof` / `--import FILE.vaprof` | Move a profile |
-| `--self-test` / `--uninstall` | Verify or remove this build |
+| 0 | The draft passed, or another command succeeded |
+| 1 | Usage or file error |
+| 2 | Below the pass mark (or your `--threshold`) |
+| 3 | No score is possible. `no_score_reason` in the JSON says why |
+| 4 | Stored data is out of date. The message says what to run, usually `--rebuild` |
 
-### Ingest
-`--tag TAG[,TAG]` · `--title` · `--date YYYY-MM-DD` · `--recursive` · `--exclude GLOB` ·
-`--no-strip-quotes` · `--keep-code` · `--dry-run` (prints the extracted vector, writes
-nothing)
+**What to fix.** `DO THIS FIRST` lists only habits at least 2 of the author's own standard
+deviations off, for a draft of that length. A short draft is judged against short passages.
+Fix one or two things, then score again. Stop at the pass mark; chasing 100 makes the writing worse.
 
-### Analysis
-`--json` · `--verify` · `--threshold N` · `--top N` · `--full` · `--chunk N` · `--seed N` ·
-`--tag NAME` (score against one register) · `--since`/`--until` (date-window the profile) ·
-`--against NAME[,NAME]` · `--compare A B` · `--explain FEATURE|FAMILY`
+**Phrases.** A signature phrase is "missing" only if at least 3 uses were expected in a draft that
+long. Words you never use are reported, including a built-in list of about 130 that machine
+drafts overuse ("delve", "testament to"). That list is only compared with your own habits,
+and needs a corpus of 10,000 words.
 
-### Background
-`--build-background DIR` · `--add-background DIR` · `--background-stats`
+**Copying.** If too many 8-word runs also appear in the corpus, the score is capped at 60. The limit
+is 2%, or more for authors who repeat themselves, but never above 20%. `style_score` is
+the score before the cap.
 
----
+**`--verify`** redraws the random part of the score five times: `holds`, `soft` (treat as
+provisional) or `overfit` (do not trust it).
 
 ## How well does it work
 
-Validated against six public-domain authors — Austen, Dickens, Doyle, Melville, Twain,
-Wilde — each **trained on one book and tested on a different one**, so topic and character
-names cannot leak. `cargo run --release -p validate -- data/validation data/valbg`.
+Six novelists (Austen, Dickens, Doyle, Melville, Twain, Wilde). Each profile is trained on one
+book and tested on another, with 1,705 passages scored through the command line.
 
-| Background | Pooled AUC | Own-author mean | Other-author mean |
-|---|---|---|---|
-| Shipped bootstrap | 0.756 | 76.8 | 57.7 |
-| Period-matched | **0.885** | 66.7 | **9.6** |
+| Words in the draft | 100 | 200 | 400 | 800 | 1600 |
+|---|---|---|---|---|---|
+| Ranking (AUC: 0.5 is chance, 1 is perfect) | .713 | .753 | .773 | .753 | .814 |
+| Author's own unseen text passing | .49 | .54 | .46 | .35 | .40 |
+| The other novelists' text passing | .23 | .18 | .12 | .06 | .03 |
+| Features wrongly flagged on own text (.05 is ideal) | .055 | .050 | .056 | .063 | .075 |
 
-Two things that measurement settled:
+- **Similar writers get confused, above all in short drafts.** At 100 words, almost a quarter
+  of other novelists' passages pass. Under 200 words, a pass is weak evidence.
+- **A different kind of book fails.** Wilde's novel and his prison letter never pass
+  against each other. One book is not a whole voice: own text passes less than the 75% target.
+- **A matching background helps.** In a smaller test (`tools/validate`), with other Victorian novels
+  as the background:
 
-- **Background quality is a ceiling on score quality.** Identical authors, identical test,
-  only the background changed: +0.13 AUC. This is why `--build-background` matters more
-  than it looks.
-- **A single-register profile does not recognise its own author elsewhere.** Wilde trained
-  on *De Profundis* scored *Dorian Gray* at AUC 0.601 while every other author scored
-  0.85–1.00. That is the case for `--tag`.
+| Words in the draft | 100 | 200 | 400 | 800 | 1600 |
+|---|---|---|---|---|---|
+| AUC, shipped background | .762 | .728 | .802 | .817 | .836 |
+| AUC, period background | .842 | .797 | .863 | .876 | .909 |
+| Others passing, shipped | .19 | .15 | .07 | .05 | .02 |
+| Others passing, period | .06 | .04 | .01 | .01 | .00 |
 
-The embedded POS tagger scores **94.96%** on held-out UD English (82.4% on unseen words),
-which is the realistic ceiling for an averaged perceptron on 405k training tokens of web
-and academic text.
+These are old novels, used because they are free to share. Expect other numbers on modern
+writing. A score is a model estimate, not a probability of authorship.
 
-Caveat worth stating: those are 19th-century novels, chosen because they are unambiguously
-distinct voices in the public domain. They are not the register this tool is built for, and
-absolute numbers will differ on contemporary prose.
+## How it works
 
----
+Each document becomes 1,389 numbers: sentence rhythm, function words, punctuation, character
+and part-of-speech patterns, syntax, stance, vocabulary and structure. Three scorers compare a
+draft with the profile:
 
-## Architecture
+- **Burrows's Delta**: how unusual the draft's and the author's word habits are, relative to other people.
+- **Deviation**: how far each habit is from the author's, measured in the author's own variation.
+- **Impostors**: in 250 rounds on random subsets of the numbers, how often the draft is closer
+  to the author than to each of 25 other texts.
 
-Rust, two crates. `core` holds all logic and never prints or exits; `cli` owns exit codes,
-argument parsing and rendering.
+They count equally. A fit for each length, on the author's passages and other people's, turns the
+result into 0–100. The background also holds generic machine-written drafts, up to a quarter of
+the texts, because such a draft is the usual alternative to the author's own.
 
-```
-crates/core/         normalize, segment, tagger, features, profile,
-                     calibrate, score, idiolect, verbatim, bundle
-crates/cli/          the binary
-tools/train-tagger   trains the embedded POS tagger (run once)
-tools/build-background  builds the reference corpus
-tools/validate       the statistical validation suite
-skill/               the Claude Code skill
-assets/              embedded tagger and background corpus
-plan.md              the full design, with every decision and why
-```
+The same input and seed always give the same score. `plan.md` records the design decisions and the
+evidence behind them.
 
-**Storage** lives in `~/.voice_analyzer/`. Documents are content-addressed by SHA-256; the
-raw bytes are archived before anything is transformed, and every derived artifact —
-vectors, profile, calibration, idiolect, verbatim index — is reproducible from them with
-`--rebuild`. That is what lets the feature set change without losing data.
+## More commands
 
-**Determinism** is a requirement, not a nicety: the same input and seed must give a
-byte-identical score across runs and thread counts, or an agent cannot tell a real
-improvement from sampling noise.
+`voice_analyzer --help` lists every flag; [skill/reference.md](skill/reference.md) explains the
+JSON and batch files.
 
-`plan.md` documents 19 numbered design decisions and the reasoning behind each — including
-two that measurement reversed, and several places where a target was retired rather than
-met because the reason for it had gone away.
+| Command | Use |
+|---|---|
+| `--compare A B` | Two drafts side by side |
+| `--explain rhythm` (`-a draft.md`) | One feature or family in detail, next to a draft |
+| `--ls-corpus`, `--forget SHA\|PATH` | List documents, remove one |
+| `--rebuild --since 2020-01-01` | Use only newer writing. Kept until `--rebuild --all-dates` |
+| `--batch FILE.json` | Add, replace and remove many documents in one step, with book groups |
+| `--evaluate-groups --against A,B` | Hold out each book and see which profile is nearest |
+| `--export F.vaprof`, `--import F.vaprof` | Move a profile. `--with-corpus` includes the writing itself |
 
----
+Give chapters of one book the same `group` in a batch file. Calibration then holds out the
+whole book, so a passage is not recognised by its characters.
 
 ## Development
 
 ```bash
-cargo test --release              # 144 tests
-cargo run --release -p validate -- data/validation data/valbg
-./target/release/voice_analyzer --self-test
+cargo test --release
+cargo run --release -p validate -- data/validation             # exits 1 outside its floors
+cargo run --release -p validate -- data/validation data/valbg  # with the period background
 ```
 
-Regenerating the embedded assets (rarely needed — changing them invalidates stored
-profiles):
-
-```bash
-# treebanks: see the fetch commands in plan.md §14
-cargo run --release -p train-tagger -- --iters 10
-cargo run --release -p build-background -- data/treebanks assets
-```
-
----
+`crates/core` holds the logic and never prints; `crates/cli` is the command; `tools/` trains the
+tagger, builds the background and runs the validation. After changing how text is read or
+measured, raise `EXTRACTOR_VERSION`, or old vectors will be mixed with new ones.
 
 ## Licensing
 
@@ -415,44 +246,3 @@ If you redistribute assets you have generated, you inherit the treebank terms, G
 NonCommercial clause included. See `NOTICE`.
 
 *This is a reading of the licenses, not legal advice.*
-
-## Book corpora, batch updates, and evaluation
-
-Use `--batch training.json` for per-chapter titles, tags, dates, normalization options,
-and stable book groups. A batch validates every source, stages changes, saves the matrix
-once, rebuilds and calibrates once, then replaces the live profile. Unchanged batches
-skip parsing, rebuilding, and calibration. Parsed documents are cached by content,
-feature schema, tagger version, and normalization options; caches are disposable and
-excluded from exports. Nested-phrase deduplication uses an indexed lookup, avoiding
-the former quadratic comparison scan. Failed validation leaves the live profile unchanged. An interrupted
-commit leaves a journal and retained data for recovery; see the [batch reference](skill/reference.md#batch-corpus-updates).
-
-```bash
-voice_analyzer -p lewiscarroll --batch training.json
-voice_analyzer -p lewiscarroll --default-register fiction
-voice_analyzer -p lewiscarroll -a draft.txt --against janeausten,charlottebronte --json
-voice_analyzer -p lewiscarroll --evaluate-groups --tag fiction --against janeausten,charlottebronte,emilybronte,annebronte
-```
-
-Register selection is explicit `--tag`, then `--auto-register`, then the stored default
-(`whole` unless configured). Rivals use the same selected register; missing or uncalibrated
-registers yield no numeric comparison. Auto selection is opt-in and reports its method.
-`--compare` follows the same selection rules.
-
-`--evaluate-groups` holds out each complete book group and reports a fixed cosine-distance
-nearest-author baseline, book-weighted accuracy, and a confusion table. It does not validate
-0–100 scores. Keep related editions/adaptations in one group. Exact test duplicates are
-excluded from rivals. Targets with insufficient remaining training are explicitly skipped;
-Emily Brontë's single novel cannot supply independent-book validation.
-
-Calibration fingerprints cover profile statistics, corpus membership and normalization,
-feature vectors, and reference statistics/vectors. A mismatch or legacy calibration blocks
-scoring with a rebuild instruction. `--forget` rebuilds and recalibrates, and deletes the
-forgotten text's parsed cache. Export/import preserves fingerprints, groups, and defaults.
-
-The shipped modern treebank background is provisional for literary voices. Its distinct
-author count is unknown; documents must not be counted as authors. Directory background
-imports also report author diversity as unknown. A suitable literary reference needs
-independent authors and books excluded from the target/test corpora. Proper-name phrases
-are marked as content and excluded from signature advice using a POS-tagger heuristic;
-this is not a complete separation of subject matter from style.
