@@ -138,7 +138,7 @@ fn measure(
             text, &normalize::Options::default(), &p.stats(), bg, Some(cal), &tg, 0,
             score::DEFAULT_CHUNK_WORDS, None, calibrate::DEFAULT_SEED, None,
         );
-        (r.score.expect("a score") as f64, r.passed == Some(true))
+        (r.score.unwrap_or(0) as f64, r.passed == Some(true))
     };
     let own: Vec<_> = own.iter().map(run).collect();
     let others: Vec<_> = others.iter().map(|t| run(t)).collect();

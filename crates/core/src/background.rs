@@ -236,8 +236,8 @@ impl Background {
         }
         if self.windows.meta.is_empty() {
             notes.push(
-                "no passages cut to length: pass marks for short drafts compare against whole \
-                 documents by other people"
+                "no passages cut to length: only drafts about as long as these documents are \
+                 compared with other people's writing directly"
                     .into(),
             );
         }

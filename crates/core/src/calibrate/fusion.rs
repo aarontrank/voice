@@ -10,6 +10,9 @@ const CLOSER: [f64; 3] = [-1.0, -1.0, 1.0];
 /// turn a small difference into a large one.
 const MIN_SCALE: [f64; 3] = [0.02, 0.05, 0.04];
 const RIDGE: f64 = 1e-3;
+/// How often the author's passages must rank closer than strangers' for a fit to
+/// mean anything.
+const MIN_AUC: f64 = 0.6;
 
 /// An equal-weight average of the three scorers, then a two-parameter logistic.
 ///
@@ -32,8 +35,8 @@ fn mean_var(xs: &[Raw], i: usize) -> (f64, f64) {
 }
 
 impl Fusion {
-    /// `None` when the author is no closer to their own profile than strangers
-    /// are. Every draft would then score exactly the pass mark, and so pass. Both
+    /// `None` when the author is hardly closer to their own profile than strangers
+    /// are. Nearly every draft would then score the pass mark, and so pass. Both
     /// populations must be non-empty.
     pub fn fit(genuine: &[Raw], impostor: &[Raw]) -> Option<Fusion> {
         let mut f = Fusion::default();
@@ -44,8 +47,9 @@ impl Fusion {
             f.scale[i] = ((vg + vi) / 2.0).sqrt().max(*least);
         }
         let closeness = |xs: &[Raw]| xs.iter().map(|r| f.closeness(r)).collect::<Vec<f64>>();
-        (f.slope, f.bias) = platt(&closeness(genuine), &closeness(impostor));
-        (f.slope > 1e-6).then_some(f)
+        let (own, others) = (closeness(genuine), closeness(impostor));
+        (f.slope, f.bias) = platt(&own, &others);
+        (f.slope > 0.0 && super::auc(&own, &others) >= MIN_AUC).then_some(f)
     }
 
     fn closeness(&self, raw: &Raw) -> f64 {
@@ -180,5 +184,9 @@ mod tests {
         let (near, far) = (cloud([0.1, 0.5, 0.9], 0.1, 50, 2), cloud([1.0, 3.0, 0.0], 0.1, 20, 1));
         assert_eq!(Fusion::fit(&far, &near), None);
         assert_eq!(Fusion::fit(&[raw([0.5; 3]); 8], &[raw([0.5; 3]); 30]), None);
+        // A hair closer is not enough: scores are whole points, and nearly every
+        // draft would round to the pass mark.
+        let (a, b) = (cloud([0.49, 0.99, 0.51], 0.3, 40, 3), cloud([0.5, 1.0, 0.5], 0.3, 40, 3));
+        assert_eq!(Fusion::fit(&a, &b), None);
     }
 }
