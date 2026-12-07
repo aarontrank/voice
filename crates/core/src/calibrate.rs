@@ -741,6 +741,48 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_work_is_left_out_when_there_are_works_to_spare() {
+        let works = |s: &str| s.chars().map(String::from).collect::<Vec<_>>();
+        assert_eq!(left_out(&works("aaabbbcc"), 1), [0, 1, 2]);
+        assert_eq!(left_out(&works("aaaabbbb"), 1), [1], "only two works");
+        assert_eq!(left_out(&works("aaaabcd"), 1), [1], "too little would remain");
+    }
+
+    #[test]
+    fn marks_interpolate_between_lengths_and_hold_at_the_ends() {
+        let fit = |words, pass| LengthFit {
+            words,
+            fitted_at: words,
+            fusion: Fusion::default(),
+            pass,
+            far5: 0.0,
+            deviation_mean: 0.0,
+            deviation_p90: 0.0,
+            scalar: ScalarStats {
+                mean: vec![pass],
+                sd: vec![1.0 + pass],
+                p10: vec![0.0],
+                p90: vec![9.0],
+            },
+        };
+        let mut cal = Calibration::unusable(1, Vec::new());
+        assert_eq!(cal.pass_mark(200), None);
+        let mut whole = Stats::zeros(2);
+        whole.mean = vec![7.0, 8.0];
+        assert_eq!(cal.stats_at(200, &whole).mean, [7.0, 8.0], "nothing to match lengths with");
+
+        cal.by_length = vec![fit(100, 0.0), fit(400, 2.0)];
+        assert_eq!(cal.pass_mark(200), None, "an unusable calibration has no pass mark");
+        cal.usable = true;
+        for (words, mark) in [(0, 50), (50, 50), (100, 50), (200, 73), (400, 88), (9000, 88)] {
+            assert_eq!(cal.pass_mark(words), Some(mark), "{words} words");
+        }
+        let stats = cal.stats_at(200, &whole);
+        assert!((stats.mean[0] - 1.0).abs() < 1e-9 && (stats.sd[0] - 2.0).abs() < 1e-9);
+        assert_eq!((stats.p90[0], stats.mean[1]), (9.0, 8.0));
+    }
+
+    #[test]
     fn eer_is_zero_when_perfectly_separated() {
         assert!(eer(&[0.9, 0.95], &[0.05, 0.1]) < 1e-6);
     }

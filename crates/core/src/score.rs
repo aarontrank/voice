@@ -362,6 +362,71 @@ mod tests {
         .sum();
         assert!((total - 1.0).abs() < 1e-9, "weights sum to {total}");
     }
+
+    /// 400 random writers, the last of whom also appears as row 10.
+    fn crowd() -> Background {
+        let cols = features::N_FEATURES;
+        let mut r = SplitMix64::new(5);
+        let mut pool = crate::store::vectors::Vectors::new(0, cols);
+        for _ in 0..400 {
+            let row: Vec<f32> = (0..cols).map(|_| r.below(200) as f32 / 100.0 - 1.0).collect();
+            pool.push(&row);
+        }
+        let last = pool.row(399).unwrap().to_vec();
+        pool.set(10, &last);
+        let mut stats = crate::background::build("test", 0, 0, &pool);
+        stats.sources = (0..400).map(|i| if i == 399 { 10 } else { i }).collect();
+        Background::new(
+            stats,
+            pool,
+            crate::background::Windows::empty(),
+            Default::default(),
+            false,
+        )
+    }
+
+    #[test]
+    fn a_background_text_competes_with_everyone_but_itself_and_its_copies() {
+        let bg = crowd();
+        let rounds = Rounds::new(&bg, 1);
+        let text = z_vector(bg.impostors.row(399).unwrap(), &bg);
+        let stranger = z_vector(bg.impostors.row(200).unwrap(), &bg);
+        // An author much like this text, though not as like it as itself.
+        let author: Vec<f32> = text.iter().zip(&stranger).map(|(a, b)| a + 0.2 * b).collect();
+        assert!(rounds.wins(&text, &author, None) < 1.0, "its own rows were never drawn");
+        assert!(rounds.wins(&text, &author, Some(399)) < 1.0, "the copy was let off too");
+        assert_eq!(rounds.wins(&text, &author, Some(10)), 1.0);
+    }
+
+    #[test]
+    fn every_background_document_can_be_drawn() {
+        let drawn: std::collections::BTreeSet<u32> =
+            Rounds::new(&crowd(), 1).0.into_iter().flat_map(|r| r.sources).collect();
+        assert_eq!(drawn.len(), 399);
+    }
+
+    #[test]
+    fn an_empty_background_decides_nothing() {
+        let empty = crate::store::vectors::Vectors::new(0, features::N_FEATURES);
+        let mut bg = crowd();
+        bg.impostors = empty;
+        assert_eq!(Rounds::new(&bg, 1).wins(&[], &[], None), 0.5);
+    }
+
+    /// Columns the background never or hardly ever uses are the ones that used to
+    /// swamp every comparison.
+    #[test]
+    fn no_column_counts_for_more_than_three_background_sigmas() {
+        let mut bg = crowd();
+        let heading = features::index_of("heading_per_1k").unwrap();
+        let thence = features::index_of("fw:thence").unwrap();
+        let the = features::index_of("fw:the").unwrap();
+        bg.stats.sd[heading] = 0.0;
+        bg.stats.sd[thence] = 1e-6;
+        assert_eq!(bg.z(heading, 50.0), 3.0);
+        assert!(bg.z(thence, bg.stats.mean[thence] + 0.1).abs() < 0.5);
+        assert_eq!(bg.floored_sd()[the], bg.stats.sd[the].max(bg.floored_sd()[thence]));
+    }
 }
 
 use crate::calibrate::{Calibration, Raw};

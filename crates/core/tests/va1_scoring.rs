@@ -2,7 +2,7 @@
 #![cfg(all(feature = "embedded-model", feature = "embedded-background"))]
 
 use std::path::PathBuf;
-use voice_analyzer_core::background::Background;
+use voice_analyzer_core::background::{Background, Windows};
 use voice_analyzer_core::calibrate::{self, Calibration, CalibrationSet};
 use voice_analyzer_core::rng::SplitMix64;
 use voice_analyzer_core::store::manifest::Filter;
@@ -140,6 +140,10 @@ fn subject(label: &str, docs: usize, words: usize, head: fn(usize) -> String) ->
 }
 
 impl Subject {
+    fn store(&self) -> store::ProfileStore {
+        let st = store::Store::open(Some(self.dir.0.join("store"))).unwrap();
+        st.open_profile("subject").unwrap()
+    }
     fn score_with(&self, text: &str, cal: &Calibration) -> score::Scored {
         score::score_document(
             text,
@@ -258,14 +262,86 @@ fn a_corpus_under_the_floor_gets_no_score() {
 #[test]
 fn results_do_not_depend_on_thread_count() {
     let s = subject("threads", 12, 1500, no_heading);
-    let root = s.dir.0.join("store");
     let run = |threads| {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
         pool.install(|| {
-            let ps = store::Store::open(Some(root.clone())).unwrap().open_profile("subject").unwrap();
-            calibrate::recalibrate(&ps, &Filter::default(), &s.bg, calibrate::DEFAULT_SEED).unwrap()
+            calibrate::recalibrate(&s.store(), &Filter::default(), &s.bg, calibrate::DEFAULT_SEED).unwrap()
         })
     };
     let json = |c: &CalibrationSet| serde_json::to_string(c).unwrap();
     assert_eq!(json(&run(1)), json(&run(7)));
+}
+
+#[test]
+fn every_profile_is_scored_with_the_same_family_weights() {
+    let s = subject("weights", 22, 800, no_heading);
+    for f in s.score(&write(&PLAIN, 1, 300)).distances.families {
+        let family = voice_analyzer_core::features::Family::INTERPRETABLE
+            .iter()
+            .find(|x| x.as_str() == f.family);
+        if let Some(family) = family {
+            assert_eq!(f.weight, score::family_weight(*family), "{}", f.family);
+        }
+    }
+}
+
+#[test]
+fn a_length_with_too_little_other_writing_borrows_the_nearest_fit() {
+    let mut s = subject("borrow", 12, 1500, no_heading);
+    for m in s.bg.windows.meta.iter_mut().filter(|m| m.length == 100) {
+        m.length = 99;
+    }
+    let cal =
+        calibrate::recalibrate(&s.store(), &Filter::default(), &s.bg, calibrate::DEFAULT_SEED)
+            .unwrap()
+            .main;
+    assert_eq!((cal.by_length[0].words, cal.by_length[0].fitted_at), (100, 200));
+    assert_eq!((cal.by_length[1].words, cal.by_length[1].fitted_at), (200, 200));
+    assert_ne!(cal.by_length[0].pass, cal.by_length[1].pass, "the pass mark is its own");
+}
+
+#[test]
+fn a_background_without_passages_is_used_whole_and_says_so() {
+    let mut s = subject("whole", 12, 1500, no_heading);
+    s.bg.windows = Windows::empty();
+    s.cal = calibrate::recalibrate(
+        &s.store(),
+        &Filter::default(),
+        &s.bg,
+        calibrate::DEFAULT_SEED,
+    )
+    .unwrap();
+    assert_eq!(s.cal.main.n_impostor, 200);
+    assert!(!s.score(&write(&OFFICIAL, 3, 400)).passed.unwrap());
+    assert!(s.bg.adequacy().iter().any(|n| n.contains("cut to length")));
+}
+
+#[test]
+fn a_calibration_from_before_lengths_is_readable_but_not_used() {
+    let s = subject("old-file", 12, 1500, no_heading);
+    let path = calibrate::path(&s.store());
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let main = json["main"].as_object_mut().unwrap();
+    main.remove("by_length");
+    main.insert("weights".into(), serde_json::json!([-3.0, 1.0, 5.0]));
+    main.insert("family_weights".into(), vec![0.1; 9].into());
+    json["input_fingerprint"] = "from an earlier version".into();
+    std::fs::write(&path, json.to_string()).unwrap();
+
+    let old = calibrate::load(&s.store()).unwrap().unwrap();
+    assert!(old.main.usable);
+    assert_eq!(s.score_with("Nobody saw it.", &old.main).score, None);
+    let err = calibrate::load_fresh(&s.store(), &s.bg).unwrap_err();
+    assert!(err.to_string().contains("--rebuild"), "{err}");
+}
+
+#[test]
+fn regrouping_documents_into_works_makes_a_calibration_stale() {
+    let s = subject("regroup", 10, 300, no_heading);
+    let ps = s.store();
+    assert!(calibrate::load_fresh(&ps, &s.bg).is_ok());
+    let sha = ps.manifest.list(&Filter::default()).unwrap()[0].sha.clone();
+    ps.manifest.set_meta(&format!("group:{sha}"), "a novel").unwrap();
+    assert!(calibrate::load_fresh(&ps, &s.bg).is_err());
 }

@@ -51,33 +51,38 @@ pub fn cut(
         let room: Vec<usize> = docs.iter().map(|d| d.words as usize / length).collect();
         spread(&room, PER_LENGTH)
     });
-    let mut parsed = Vec::new();
-    for (i, d) in docs.iter().enumerate() {
-        if counts.iter().any(|c| c[i] > 0) {
-            parsed.push((i, crate::parsed_cache::load(store, d, tagger)?));
-        }
-    }
-    Ok(parsed
-        .par_iter()
-        .flat_map_iter(|(i, doc)| {
-            let Some(parent) = vectors.row(docs[*i].row as usize) else {
-                return Vec::new();
-            };
-            let prefix = docs[*i].sha.get(..8).unwrap_or("");
-            let phase = u32::from_str_radix(prefix, 16).unwrap_or(0) as f64 / 4_294_967_296.0;
-            let mut out = Vec::new();
-            for (length, count) in LENGTHS.iter().zip(&counts) {
-                for (a, b) in doc.passages(*length, count[*i], phase) {
-                    out.push(Own {
-                        doc: *i,
-                        length: *length,
-                        vector: Doc::window_vector(&doc.window(a, b), parent, tagger),
-                    });
-                }
+    let passages_of = |(i, doc): &(usize, Doc)| {
+        let mut out = Vec::new();
+        let Some(parent) = vectors.row(docs[*i].row as usize) else {
+            return out;
+        };
+        let prefix = docs[*i].sha.get(..8).unwrap_or("");
+        let phase = u32::from_str_radix(prefix, 16).unwrap_or(0) as f64 / 4_294_967_296.0;
+        for (length, count) in LENGTHS.iter().zip(&counts) {
+            for (a, b) in doc.passages(*length, count[*i], phase) {
+                out.push(Own {
+                    doc: *i,
+                    length: *length,
+                    vector: Doc::window_vector(&doc.window(a, b), parent, tagger),
+                });
             }
-            out
-        })
-        .collect())
+        }
+        out
+    };
+    let picked: Vec<usize> = (0..docs.len())
+        .filter(|i| counts.iter().any(|c| c[*i] > 0))
+        .collect();
+    let mut own = Vec::new();
+    // In batches: the store cannot be read from several threads, and a corpus of
+    // books does not fit in memory parsed.
+    for batch in picked.chunks(32) {
+        let mut parsed = Vec::new();
+        for i in batch {
+            parsed.push((*i, crate::parsed_cache::load(store, &docs[*i], tagger)?));
+        }
+        own.par_extend(parsed.par_iter().flat_map_iter(passages_of));
+    }
+    Ok(own)
 }
 
 #[cfg(test)]
