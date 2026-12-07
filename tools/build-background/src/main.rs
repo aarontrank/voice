@@ -70,12 +70,30 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let tagger = tagger::embedded();
     let started = std::time::Instant::now();
-    let windows = background::windows_from_texts(&texts, &tagger);
+    // Copies of a draft are adjacent, after every treebank document.
+    let drafts = background::machine_drafts();
+    let copies = background::MACHINE_DRAFT_COPIES;
+    let drafts: Vec<String> = drafts.into_iter().flat_map(|d| vec![d; copies]).collect();
+    let all: Vec<String> = texts.iter().chain(&drafts).cloned().collect();
+    let mut windows = background::windows_from_texts(&all, &tagger);
+
+    // Built apart, so that the phrase table and common list stay human writing.
     let built = background::vectors_from_texts(texts, &tagger);
-    let (vectors, words, skipped) = (built.vectors, built.words, built.skipped);
+    let (mut vectors, skipped) = (built.vectors, built.skipped);
+    let drafted = background::vectors_from_texts(drafts, &tagger);
+    let words = built.words + drafted.words / copies as u64;
+    let people = vectors.rows();
+    for row in (0..drafted.vectors.rows()).filter_map(|r| drafted.vectors.row(r)) {
+        vectors.push(row);
+    }
+    let source = |row: usize| if row < people { row } else { people + (row - people) / copies };
+    for m in &mut windows.meta {
+        m.source = source(m.source as usize) as u32;
+    }
     println!(
-        "vectorized {} documents ({} words, {skipped} below the length floor) in {:.1}s",
-        vectors.rows(),
+        "vectorized {people} documents and {} machine drafts ({} words, {skipped} below the \
+         length floor) in {:.1}s",
+        drafted.vectors.rows() / copies,
         words,
         started.elapsed().as_secs_f64()
     );
@@ -83,11 +101,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Each UD document is a separate source text, so distinct documents is a
     // sound lower bound on distinct authors -- the number §7.4 cares about most.
     let mut stats = background::build(
-        "UD English EWT + GUM (bootstrap)",
-        vectors.rows(),
+        "UD English EWT + GUM + machine drafts (bootstrap)",
+        people,
         words,
         &vectors,
     );
+    stats.sources = (0..vectors.rows()).map(|r| source(r) as u32).collect();
+    stats.docs = people + drafted.vectors.rows() / copies;
     // The common head, as text. Single words and short phrases only: longer
     // n-grams are too specific to be things "everyone writes".
     let mut common: Vec<(String, u32)> = built

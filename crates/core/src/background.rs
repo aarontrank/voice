@@ -375,6 +375,18 @@ pub fn vectors_from_texts<I: IntoIterator<Item = String>>(
     }
 }
 
+/// How often each machine draft is counted in a background, so that a few dozen
+/// weigh enough beside hundreds of documents by people.
+pub const MACHINE_DRAFT_COPIES: usize = 4;
+
+/// Generic prose by a language model: the usual alternative to an author's own
+/// draft, and nothing like it is in the treebanks.
+pub fn machine_drafts() -> Vec<String> {
+    let file = include_str!("machine_drafts.txt");
+    let drafts = file.split("=====\n").skip(1);
+    drafts.map(|d| d.trim().to_string()).collect()
+}
+
 /// Cuts the passages calibration compares against, spread evenly over the
 /// documents `vectors_from_texts` keeps. A passage's source is its document's row.
 pub fn windows_from_texts(texts: &[String], tagger: &crate::tagger::Tagger<'_>) -> Windows {
@@ -453,4 +465,35 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machine_drafts_are_whole_texts_without_the_file_header() {
+        let drafts = machine_drafts();
+        assert_eq!(drafts.len(), 48);
+        assert!(drafts[0].starts_with("# Growing Vegetables"));
+        assert!(drafts.iter().all(|d| d.split_whitespace().count() > 150));
+        assert!(!drafts.iter().any(|d| d.contains("=====") || d.contains("separator line")));
+    }
+
+    #[cfg(feature = "embedded-background")]
+    #[test]
+    fn the_shipped_background_counts_each_machine_draft_four_times_as_one_source() {
+        let bg = Background::bootstrap().unwrap();
+        assert_eq!(bg.stats.sources.len(), bg.impostors.rows());
+        let mut copies = std::collections::BTreeMap::new();
+        for s in &bg.stats.sources {
+            *copies.entry(*s).or_insert(0) += 1;
+        }
+        assert_eq!(copies.values().filter(|n| **n == MACHINE_DRAFT_COPIES).count(), 48);
+        assert_eq!(copies.values().filter(|n| **n == 1).count(), copies.len() - 48);
+        assert_eq!(bg.stats.docs, copies.len());
+        assert!(bg.windows.meta.iter().all(|m| copies.contains_key(&m.source)));
+        let drafted = |m: &&WindowMeta| m.length == 100 && copies[&m.source] > 1;
+        assert!(bg.windows.meta.iter().filter(drafted).count() > 20);
+    }
 }
