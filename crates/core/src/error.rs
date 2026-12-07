@@ -14,6 +14,8 @@ pub enum Error {
     /// Stored vectors were built by a different feature registry (§4). The data
     /// is intact; it just has to be recomputed from the archive.
     SchemaMismatch { stored: u64, current: u64 },
+    /// Derived data no longer matches what it was made from. Says what to rebuild.
+    Stale(String),
     /// Profile is below the scoring floor (D11): a diagnostic is possible, a
     /// score is not.
     BelowScoringFloor { docs: usize, words: u64 },
@@ -36,6 +38,7 @@ impl fmt::Display for Error {
                 "stored vectors use feature schema {stored:x}, this build uses {current:x}; \
                  run --rebuild to recompute them from the archive"
             ),
+            Error::Stale(s) => write!(f, "{s}"),
             Error::BelowScoringFloor { docs, words } => write!(
                 f,
                 "profile holds {docs} documents / {words} words, below the scoring floor of \

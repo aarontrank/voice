@@ -7,8 +7,8 @@ use voice_analyzer_core::error::Error;
 use voice_analyzer_core::features::{self, Family};
 use voice_analyzer_core::ingest::IngestReport;
 use voice_analyzer_core::exemplars::Passage;
-use voice_analyzer_core::profile::{FeatureStats, Profile};
-use voice_analyzer_core::store::manifest::Filter;
+use voice_analyzer_core::profile::{FeatureStats, Profile, Stats};
+use voice_analyzer_core::store::manifest::{DocRecord, Filter};
 use voice_analyzer_core::store::{ProfileStore, Store};
 use voice_analyzer_core::{profile, tagger};
 
@@ -212,7 +212,7 @@ pub fn ingest(
     if let Some(c) = cal {
         if c.usable {
             println!(
-                "calibration: AUC {:.3} ({}), pass mark {}",
+                "calibration: AUC {:.3} ({}), pass mark {} for a 400-word draft",
                 c.auc,
                 c.quality(),
                 c.recommended_threshold
@@ -275,6 +275,8 @@ pub fn stats(
         sentences = docs.iter().map(|d| d.sentences).sum();
     }
 
+    let marks = cal.filter(|c| c.usable).map(pass_marks);
+
     if as_json {
         let mut v = serde_json::to_value(p)?;
         v["doc_count"] = json!(doc_count);
@@ -287,6 +289,14 @@ pub fn stats(
             v["features"] = json!(stats.get(..features::N_SCALAR).unwrap_or(stats));
             drop_key(&mut v, "registers", "features");
             drop_key(&mut cal, "by_length", "scalar");
+        }
+        if let Some(marks) = marks {
+            cal["pass_marks"] = marks
+                .iter()
+                .map(|(words, pass, far5)| {
+                    json!({"words": words, "pass_mark": pass, "score_at_far5": far5})
+                })
+                .collect();
         }
         println!(
             "{}",
@@ -326,19 +336,46 @@ pub fn stats(
         println!("--until      {u}");
     }
 
+    if !p.near_duplicate_sets.is_empty() {
+        println!(
+            "\nNEAR-DUPLICATES  {} documents, {} set(s); calibration treats each set as one work.\n\
+             \x20 Each still counts in the averages. Keep one of a set and drop the rest: --forget SHA",
+            p.near_duplicates,
+            p.near_duplicate_sets.len()
+        );
+        let all = ps.manifest.list(&Filter::default())?;
+        for set in p.near_duplicate_sets.iter().take(10) {
+            let titles: Vec<String> = all
+                .iter()
+                .filter(|d| set.contains(&d.sha))
+                .take(6)
+                .map(|d| format!("{} {}", &d.sha[..10.min(d.sha.len())], d.title))
+                .collect();
+            let more = set.len() - titles.len();
+            let more = if more > 0 { format!(" | and {more} more") } else { String::new() };
+            println!("  - {}{more}", titles.join(" | "));
+        }
+        if p.near_duplicate_sets.len() > 10 {
+            println!("  - and {} more sets (--json lists them)", p.near_duplicate_sets.len() - 10);
+        }
+    }
+
     if let Some(c) = cal {
-        println!("\nCALIBRATION");
+        println!("\nCALIBRATION  (measured on passages of about 400 words, except the pass marks)");
         println!("  built            {}", c.built_at);
         println!(
-            "  populations      {} genuine (leave-one-out), {} impostor",
+            "  populations      {} passages by the author, {} by others",
             c.n_genuine, c.n_impostor
         );
-        if c.usable {
+        if let Some(marks) = &marks {
             println!("  ROC-AUC          {:.3}  ({})", c.auc, c.quality());
             println!("  equal-error rate {:.3}", c.eer);
+            let each: Vec<String> =
+                marks.iter().map(|(words, pass, _)| format!("{pass} at {words} words")).collect();
             println!(
-                "  pass mark        {}  (25th percentile of the author's own documents)",
-                c.recommended_threshold
+                "  pass mark        {}\n{:19}(75% of the author's own passages of that length reach it)",
+                each.join(", "),
+                ""
             );
             println!(
                 "  5% false-accept  {}   1% false-accept  {}",
@@ -387,13 +424,9 @@ pub fn stats(
         }
         if !p.idiolect.anti.is_empty() {
             println!("\nNEVER USED  (common elsewhere, absent here)");
-            let sample: Vec<&str> = p
-                .idiolect
-                .anti
-                .iter()
-                .take(18)
-                .map(|s| s.as_str())
-                .collect();
+            let anti = p.idiolect.anti.iter().take(18);
+            let sample: Vec<String> =
+                anti.map(|s| voice_analyzer_core::idiolect::readable(s)).collect();
             println!("  {}", sample.join(", "));
         }
     }
@@ -409,7 +442,7 @@ pub fn stats(
                 if t.register_ready {
                     "ready"
                 } else {
-                    "needs 5 docs / 5k words"
+                    "needs 8 docs / 5k words for a score"
                 }
             );
         }
@@ -449,6 +482,12 @@ pub fn stats(
     );
     println!("tagger: {} PTB tags", tagger::embedded().n_tags());
     Ok(OK)
+}
+
+/// Draft length, pass mark, and the score 5% of other people's writing reaches.
+fn pass_marks(c: &Calibration) -> Vec<(u64, u8, u8)> {
+    let lengths = c.by_length.iter().map(|f| f.words as u64);
+    lengths.filter_map(|w| Some((w, c.pass_mark(w)?, c.far5(w)?))).collect()
 }
 
 /// Removes `key` from every object in the array `v[list]`, if there is one.
@@ -519,6 +558,8 @@ pub fn background_stats(store: &Store, as_json: bool) -> Result<u8, Error> {
                 "words": bg.stats.words,
                 "authors": bg.stats.authors,
                 "impostor_pool": bg.impostors.rows(),
+                "machine_drafts": bg.impostors.rows() - bg.stats.docs,
+                "passages": bg.windows.meta.len(),
                 "adequacy": notes,
             }))?
         );
@@ -529,10 +570,10 @@ pub fn background_stats(store: &Store, as_json: bool) -> Result<u8, Error> {
     println!("built        {}", bg.stats.built_at);
     println!("documents    {}", thousands(bg.stats.docs as u64));
     println!("words        {}", thousands(bg.stats.words));
-    println!("authors      {} (lower bound)", bg.stats.authors);
     println!(
-        "impostors    {} vectors available for §8.3",
-        bg.impostors.rows()
+        "compared     {} texts: these documents, and {} copies of generic machine drafts",
+        thousands(bg.impostors.rows() as u64),
+        bg.impostors.rows() - bg.stats.docs
     );
     if notes.is_empty() {
         println!("\nadequate for scoring");
@@ -577,11 +618,13 @@ pub fn analyze(
     cal: Option<&Calibration>,
     r: &voice_analyzer_core::score::Scored,
     no_score: Option<&str>,
+    revised: &[DocRecord],
     rivals: &[(String, Option<u8>)],
     as_json: bool,
 ) -> Result<(), Error> {
     let below_floor = p.below_scoring_floor();
     let d = &r.distances;
+    let pass_mark = cal.and_then(|c| c.pass_mark(d.words));
 
     if as_json {
         println!(
@@ -600,6 +643,7 @@ pub fn analyze(
                 "ci95": r.ci95,
                 "confidence": r.confidence,
                 "threshold": r.threshold,
+                "pass_mark": pass_mark,
                 "passed": r.passed,
                 "generic_prose": r.generic_prose,
                 "register_used": r.register_used,
@@ -613,6 +657,7 @@ pub fn analyze(
                 "loop_advice": r.loop_advice,
                 "passages": r.chunks,
                 "verbatim": r.verbatim,
+                "revises": revised.iter().map(|d| &d.sha).collect::<Vec<_>>(),
                 "phrases": r.phrases,
                 "verify": r.verify,
                 "against": rivals.iter().map(|(n, s)| json!({"profile": n, "score": s}))
@@ -624,9 +669,9 @@ pub fn analyze(
                     "usable": c.usable,
                     "auc": c.auc,
                     "quality": c.quality(),
-                    "recommended_threshold": c.recommended_threshold,
-                    "score_at_far5": c.score_at_far5,
-                    "genuine_deviation_p90": c.genuine_deviation_p90,
+                    "recommended_threshold": pass_mark,
+                    "score_at_far5": c.far5(d.words),
+                    "genuine_deviation_p90": c.at(d.words, |f| f.deviation_p90),
                 })),
                 "background": {
                     "is_bootstrap": d.background_is_bootstrap,
@@ -656,6 +701,13 @@ pub fn analyze(
         }
         (None, _) => println!("register     whole profile"),
     }
+    for d in revised {
+        println!(
+            "revising     {} '{}' (left out of the copying check)",
+            &d.sha[..10.min(d.sha.len())],
+            d.title
+        );
+    }
     println!();
 
     match r.score {
@@ -674,15 +726,18 @@ pub fn analyze(
                     ci[0], ci[1]
                 );
             }
-            if let Some(t) = r.threshold {
-                println!(
-                    "       pass mark {t} — {}",
-                    if r.passed == Some(true) {
-                        "PASSED"
-                    } else {
-                        "not reached"
-                    }
-                );
+            if let (Some(t), Some(mark)) = (r.threshold, pass_mark) {
+                let verdict = if r.passed == Some(true) {
+                    "PASSED"
+                } else {
+                    "not reached"
+                };
+                let own = format!("pass mark {mark} for {} words", thousands(d.words));
+                if t == mark {
+                    println!("       {own} — {verdict}");
+                } else {
+                    println!("       threshold {t} — {verdict} (the profile's {own})");
+                }
             }
             println!("       Scores are model estimates, not evidence of authorship; copying penalties affect SCORE only.");
             if r.generic_prose {
@@ -700,17 +755,17 @@ pub fn analyze(
 
     if let Some(v) = &r.verify {
         let verdict = match v.verdict {
-            "holds" => "HOLDS — the match survived a different sampling of the metric",
-            "soft" => "SOFT — provisional; the score moved more than this profile usually does",
-            _ => "OVERFIT — the score collapsed under resampling; do not trust this draft",
+            "holds" => "HOLDS — every redraw agrees with the first score",
+            "soft" => "SOFT — provisional; a redraw fell on the other side of the pass mark",
+            _ => "OVERFIT — several redraws fell below the pass mark; do not trust this draft",
         };
         println!(
-            "\nVERIFY  reseeded uncapped style score {} ({:+}), tolerance +/-{}\n        {verdict}",
-            v.score, v.gap, v.tolerance
+            "\nVERIFY  5 redraws of the uncapped style score; the one that disagrees most: {} ({:+})\n        {verdict}",
+            v.score, v.gap
         );
         println!(
-            "        style threshold met on both draws: {}",
-            v.threshold_holds
+            "        pass mark met on every draw: {}",
+            if v.threshold_holds { "yes" } else { "no" }
         );
     }
 
@@ -744,7 +799,8 @@ pub fn analyze(
             println!(
                 "\nVERBATIM COPYING  {:.1}% of this draft's 8-word runs appear in the corpus\n\
                  \x20 ({} of {}). The score is capped at {}. Reproducing the author's sentences\n\
-                 \x20 is not matching their voice — rewrite the copied passages.",
+                 \x20 is not matching their voice — rewrite the copied passages. If this draft is\n\
+                 \x20 a new version of an archived piece, name every archived version: --revises SHA|PATH",
                 v.share * 100.0,
                 v.matched,
                 v.total,
@@ -940,11 +996,20 @@ pub fn compare(
     Ok(OK)
 }
 
+/// A draft to explain, with the author's statistics at its length.
+pub struct Draft {
+    pub vector: Vec<f32>,
+    pub words: u64,
+    pub author: Stats,
+    /// False when there is no calibration, and `author` describes whole documents.
+    pub length_matched: bool,
+}
+
 pub fn explain(
     p: &Profile,
     register: Option<&str>,
     what: &str,
-    candidate: Option<&(Vec<f32>, u64)>,
+    candidate: Option<&Draft>,
     as_json: bool,
 ) -> Result<u8, Error> {
     let want = what.to_lowercase();
@@ -970,12 +1035,16 @@ pub fn explain(
         let rows: Vec<_> = cols
             .iter()
             .filter_map(|(i, c)| {
-                let st = stats.get(*i)?;
+                let mut st = serde_json::to_value(stats.get(*i)?).ok()?;
+                if let Some(d) = candidate {
+                    let a = &d.author;
+                    st = json!({"mean": a.mean[*i], "sd": a.sd[*i], "p10": a.p10[*i], "p90": a.p90[*i]});
+                }
                 Some(json!({
                     "feature": c.name, "family": c.family.as_str(), "unit": c.unit,
-                    "author_mean": st.mean, "author_sd": st.sd,
-                    "author_p10": st.p10, "author_p50": st.p50, "author_p90": st.p90,
-                    "yours": candidate.map(|(v, _)| v.get(*i).copied().unwrap_or(0.0)),
+                    "author_mean": st["mean"], "author_sd": st["sd"],
+                    "author_p10": st["p10"], "author_p50": st["p50"], "author_p90": st["p90"],
+                    "yours": candidate.map(|d| d.vector.get(*i).copied().unwrap_or(0.0)),
                 }))
             })
             .collect();
@@ -992,25 +1061,27 @@ pub fn explain(
     }
     println!("explaining   {what}\n");
     match candidate {
-        Some((v, words)) => {
-            println!("candidate    {} words\n", thousands(*words));
+        Some(Draft { vector, words, author, length_matched }) => {
+            println!(
+                "candidate    {} words, next to the author's own {}\n",
+                thousands(*words),
+                if *length_matched { "passages of that length" } else { "whole documents" }
+            );
             println!(
                 "  {:<26} {:>10} {:>10} {:>18}  {}",
                 "FEATURE", "YOURS", "AUTHOR", "AUTHOR 10-90", "UNIT"
             );
             for (i, c) in &cols {
-                let Some(st) = stats.get(*i) else {
-                    continue;
-                };
-                let mine = v.get(*i).copied().unwrap_or(0.0) as f64;
-                let inside = mine >= st.p10 && mine <= st.p90;
+                let mine = vector.get(*i).copied().unwrap_or(0.0) as f64;
+                let (p10, p90) = (author.p10[*i], author.p90[*i]);
+                let inside = mine >= p10 && mine <= p90;
                 println!(
                     "  {:<26} {:>10.3} {:>10.3} {:>8.3}..{:<8.3} {} {}",
                     c.name,
                     mine,
-                    st.mean,
-                    st.p10,
-                    st.p90,
+                    author.mean[*i],
+                    p10,
+                    p90,
                     if inside { "in range " } else { "OUT      " },
                     c.unit
                 );

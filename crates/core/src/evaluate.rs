@@ -73,9 +73,12 @@ pub fn groups(st: &Store, names: &[String], register: &str) -> Result<Evaluation
     let mut corpora = Vec::new();
     for name in names {
         let ps = st.open_profile(name)?;
+        let (since, until) = crate::profile::load(&ps)?.map_or((None, None), |p| (p.since, p.until));
         let docs = ps.manifest.list(&Filter {
+            since,
+            until,
             tag: (register != "whole").then(|| register.to_string()),
-            ..Default::default()
+            include_short: false,
         })?;
         if docs.is_empty() {
             return Err(Error::Unsupported(format!(

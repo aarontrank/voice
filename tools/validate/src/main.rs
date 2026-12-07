@@ -117,11 +117,7 @@ fn background_from(dir: &str) -> Background {
         .filter_map(|e| std::fs::read_to_string(e.path()).ok())
         .flat_map(|t| pieces(&strip_boilerplate(&t), DOC_WORDS))
         .collect();
-    let tg = tagger::embedded();
-    let windows = background::windows_from_texts(&texts, &tg);
-    let built = background::vectors_from_texts(texts, &tg);
-    let stats = background::build(dir, 0, built.words, &built.vectors);
-    Background::new(stats, built.vectors, windows, Default::default(), false)
+    background::from_texts(dir, &texts, None, &tagger::embedded()).0
 }
 
 /// One author's figures at one length: AUC, own pass rate, others' pass rate.
