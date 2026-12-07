@@ -1,68 +1,39 @@
 # Building a profile from scratch
 
-## 1. Find the writing
+**1. Find the writing.** Use prose the person wrote: essays, posts, sent mail, newsletters. Leave out
+text they only edited, notes taken from others, and anything that quotes someone at length.
+`.txt`, `.md`, `.html`, `.docx` and `.pdf` are read directly.
 
-Look for prose the person actually wrote, not things they received or quoted.
-Good sources: blog exports, essay drafts, sent mail, newsletters, long Slack or
-forum posts. Bad sources: anything quoting someone else at length, meeting notes
-transcribed from others, and — importantly — text they only edited.
-
-Formats: plain text, markdown, HTML, `.docx` and `.pdf` are all read directly —
-no conversion step. `.doc` and `.rtf` are not; the error names the command to fix
-each one.
-
-## 2. Ingest by register
+**2. Add it by register.**
 
 ```bash
-voice_analyzer -p aaron -i ~/writing/essays   --recursive --tag essay
-voice_analyzer -p aaron -i ~/writing/posts    --recursive --tag blog
-voice_analyzer -p aaron -i ~/mail/sent        --recursive --tag email
+voice_analyzer -p sam -i ~/writing/essays --recursive --tag essay
+voice_analyzer -p sam -i ~/mail/sent      --recursive --tag email
 ```
 
-Tag as you go, or update metadata with `--batch`. Registers are what stop an
-email being judged against essays.
+Quoted replies and block quotes are stripped. Leave that on, or a mail archive trains the
+profile on everyone the person writes to. Documents under 150 words are kept but not used.
+Adding the same file twice does nothing.
 
-Quoted replies and block quotes are stripped by default. Leave that alone unless
-you have a specific reason — a mail archive that keeps reply chains trains the
-profile on everyone the person has ever corresponded with.
+**3. Check it** with `voice_analyzer -p sam --stats`:
 
-## 3. Check what you have
+- `adequacy`: "diagnostic-only" means no score yet. 20 documents and 50,000 words is the target.
+- `REGISTERS`: which tags are `ready` to be scored on their own.
+- `NEAR-DUPLICATES`: drafts of one piece. With the person's agreement, keep one of each set and
+  `--forget SHA` the rest.
+- `CALIBRATION`: a `ROC-AUC` under 0.8 means the profile does not reliably tell this person from others.
 
-```bash
-voice_analyzer -p aaron --stats
-```
+**4. Set the usual register,** if there is one: `voice_analyzer -p sam --default-register essay`.
 
-Read three things:
-
-- **`adequacy`** — "diagnostic-only" means no score is possible yet. It will tell
-  you exactly how many more documents or words are needed.
-- **`REGISTERS`** — a register needs 5 documents and 5,000 words to be usable on
-  its own.
-- **`CALIBRATION`** — `ROC-AUC` under 0.8 means the profile does not separate this
-  person's writing from other people's reliably, and scores should be treated as
-  indicative. `own-score spread` near zero means the corpus is unusually
-  homogeneous and the pass mark will be stricter than the person's real range.
-
-Targets: **20+ documents, 50,000+ words, 2+ registers.**
-
-## 4. Improve the background corpus
-
-Every score is z-scored against a reference sample of how people write in general.
-The shipped one is a bootstrap — genuinely multi-author, but small.
+**5. Suggest a better background.** Scores compare a draft with how other people write. The shipped
+background is mostly modern web text; one closer to what the person writes separates
+similar writers better. It needs 200+ documents by many *other* people, one per file, with books
+split into chapters.
 
 ```bash
 voice_analyzer --build-background ~/reading/
-voice_analyzer --background-stats
+voice_analyzer --rebuild --all
 ```
 
-Point it at saved articles, newsletters, downloaded books — modern prose you have
-on disk. This is the highest-leverage single improvement available, because a thin
-background degrades every score in a way the tool cannot detect on its own.
-
-## Curation notes
-
-- A document under 150 words is archived but excluded from the profile: its rates
-  are too noisy to average in.
-- To drop something: `voice_analyzer -p aaron --forget <sha-prefix>`.
-- Voice drifts. To profile only recent writing:
-  `voice_analyzer -p aaron --rebuild --since 2022-01-01`.
+**Voice drifts.** To use only recent writing: `voice_analyzer -p sam --rebuild --since 2022-01-01`.
+The limit is kept until `--rebuild --all-dates`.
