@@ -35,11 +35,11 @@ impl Fusion {
     /// Both populations must be non-empty.
     pub fn fit(genuine: &[Raw], impostor: &[Raw]) -> Fusion {
         let mut f = Fusion::default();
-        for i in 0..3 {
+        for (i, least) in MIN_SCALE.iter().enumerate() {
             let (mg, vg) = mean_var(genuine, i);
             let (mi, vi) = mean_var(impostor, i);
             f.center[i] = (mg + mi) / 2.0;
-            f.scale[i] = ((vg + vi) / 2.0).sqrt().max(MIN_SCALE[i]);
+            f.scale[i] = ((vg + vi) / 2.0).sqrt().max(*least);
         }
         let closeness = |xs: &[Raw]| xs.iter().map(|r| f.closeness(r)).collect::<Vec<f64>>();
         (f.slope, f.bias) = platt(&closeness(genuine), &closeness(impostor));

@@ -169,7 +169,7 @@ profile = "default"
 chunk_words = 400
 
 [background]
-# The shipped corpus is a bootstrap (580 documents). Build your own from real
+# The shipped corpus is a bootstrap (a few hundred documents). Build your own from real
 # modern prose for better-grounded scores:
 #   voice_analyzer --build-background ~/reading/
 EOF

@@ -8,7 +8,7 @@
 //! Caveat worth stating: these are pre-1929 novels, chosen because they are
 //! unambiguously distinct voices in the public domain. They are not the register
 //! this tool is built for, and the absolute numbers will differ on contemporary
-//! prose. Exits 1 when a figure falls under its floor.
+//! prose. Exits 1 when a figure is outside its floor.
 //!
 //!   cargo run --release -p validate -- data/validation [background-texts]
 
@@ -27,8 +27,14 @@ const TESTS_PER_LENGTH: usize = 12;
 
 /// Per length: lowest acceptable AUC, lowest share of the author's own text that
 /// passes, highest share of other people's that does. Set a little outside the
-/// figures measured with the shipped background.
-const FLOORS: [(f64, f64, f64); 5] = [(0.0, 0.0, 1.0); 5];
+/// figures measured with the shipped background, and checked only with it.
+const FLOORS: [(f64, f64, f64); 5] = [
+    (0.72, 0.42, 0.28),
+    (0.70, 0.33, 0.24),
+    (0.76, 0.36, 0.12),
+    (0.78, 0.26, 0.10),
+    (0.80, 0.33, 0.08),
+];
 
 /// Gutenberg wraps each text in a licence header and footer that would
 /// otherwise be ingested as the author's prose.
@@ -219,7 +225,7 @@ fn main() -> ExitCode {
 
     let mut ok = !rows.is_empty();
     for ((length, f), (auc, own, others)) in LENGTHS.iter().zip(&mean).zip(FLOORS) {
-        if f[0] < auc || f[1] < own || f[2] > others {
+        if bg.is_bootstrap && (f[0] < auc || f[1] < own || f[2] > others) {
             println!("{length} words is outside its floor: AUC {auc}, own {own}, others {others}");
             ok = false;
         }

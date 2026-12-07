@@ -250,8 +250,8 @@ pub fn run() -> Report {
     // Held-out text in the same voice, never ingested.
     let own = run_one(&document(99));
     let stranger = run_one(&format!("{STRANGER}\n\n{STRANGER}"));
-    let own_score = own.score.unwrap_or(0);
-    let stranger_score = stranger.score.unwrap_or(100);
+    let own_score = own.style_score.unwrap_or(0);
+    let stranger_score = stranger.style_score.unwrap_or(100);
 
     checks.push(check(
         "own voice scores high",
