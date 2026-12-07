@@ -77,14 +77,11 @@ fn terms(text: &str) -> impl Iterator<Item = String> + '_ {
         })
 }
 
-/// Sentences long enough that finding one twice means the same piece of
-/// writing, not a shared sign-off.
-fn distinctive(text: &str) -> impl Iterator<Item = String> + '_ {
-    segment::paragraphs(text)
-        .into_iter()
-        .flat_map(segment::sentences)
-        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|s| count_words(s) >= 8)
+/// Every run of eight words: the same writing shares most of them, however it
+/// was edited or cut.
+fn runs(text: &str) -> Vec<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.windows(8).map(|w| w.join(" ")).collect()
 }
 
 /// The draft's terms, each with an index and its number of uses.
@@ -182,10 +179,10 @@ pub fn find(
 
     // Most of the passage is already in the draft, or in a passage chosen before.
     let repeats = |text: &str, seen: &HashSet<String>| {
-        let all: Vec<String> = distinctive(text).collect();
+        let all = runs(text);
         all.iter().filter(|s| seen.contains(*s)).count() * 2 > all.len()
     };
-    let mut seen: HashSet<String> = distinctive(&draft).collect();
+    let mut seen: HashSet<String> = runs(&draft).into_iter().collect();
     let mut candidates = Vec::new();
     for (doc, (_, units)) in docs.iter().enumerate() {
         for start in 0..units.len() {
@@ -268,7 +265,7 @@ pub fn find(
         if repeats(&text, &seen) {
             continue;
         }
-        seen.extend(distinctive(&text));
+        seen.extend(runs(&text));
         let (record, units) = &docs[c.doc];
         out.push(Passage {
             title: record.title.clone(),

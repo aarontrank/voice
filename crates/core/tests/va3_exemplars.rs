@@ -176,6 +176,13 @@ fn an_edited_long_paragraph_is_still_recognised_as_the_draft() {
 }
 
 #[test]
+fn choppy_prose_is_recognised_too() {
+    let choppy: String = (0..60).map(|k| format!("Fog {k}a came. It went. ")).collect();
+    let c = Corpus::new("choppy", &[("same", choppy.clone()), ("other", format!("Fog. {}", plain(16)))]);
+    assert_eq!(titles(&c.find(&choppy, 3)), ["other"]);
+}
+
+#[test]
 fn a_link_or_a_number_is_not_a_subject() {
     let linked = format!("See https://example.org/a and 123456 for more. {}", plain(16));
     let c = Corpus::new("link", &[("linked", linked)]);
