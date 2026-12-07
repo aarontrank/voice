@@ -133,19 +133,12 @@ pub fn distances(
         };
         let (mean, sd) = (*mean, *sd);
         let x = candidate.get(i).copied().unwrap_or(0.0) as f64;
-        // Floor the denominator against how much this feature varies *among
-        // writers generally*, not just how much this author varies.
-        //
-        // An author who never once uses the passive voice has mean 0 and sd 0 on
-        // that feature. Dividing by their own spread then divides by epsilon,
-        // and a perfectly ordinary passive rate reports as tens of millions of
-        // sigmas -- a meaningless number that also crowds every real finding out
-        // of the deviation table. The background sd is the natural scale: it
-        // says how surprising this rate is for anyone, which is exactly the
-        // question when the author's own evidence is a flat zero.
+        // The author's own spread, plus a quarter of the spread between writers.
+        // The first is measured inside the works in the corpus, so it misses how
+        // much an author shifts from one work to the next, and it is zero for
+        // anything they have never done.
         let bg_sd = bg.floored_sd()[i] as f64;
-        let floor = (0.25 * bg_sd).max(mean.abs() * 0.02).max(1e-6);
-        let denom = sd.max(floor);
+        let denom = sd.hypot(0.25 * bg_sd).max(mean.abs() * 0.02).max(1e-6);
         let t = (x - mean) / denom;
 
         let e = per_family

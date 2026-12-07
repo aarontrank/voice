@@ -91,8 +91,8 @@ impl Doc {
     /// Windows are cut on sentence boundaries rather than at a fixed word
     /// offset, because §6.5's rhythm features are computed from whole sentences
     /// and a window that bisects one would report a length that nobody wrote.
-    /// `signals` still describe the whole document: use `window_vector` to
-    /// measure a window, or its heading and link rates come out inflated.
+    /// The heading, list, code and link counts are still the whole document's:
+    /// use `window_vector` to measure a window, or those rates come out inflated.
     pub fn window(&self, start: usize, end: usize) -> Doc {
         let end = end.min(self.sentences.len());
         let start = start.min(end);
@@ -116,8 +116,23 @@ impl Doc {
             })
             .filter(|n| *n > 0)
             .collect();
+        let mut signals = self.signals.clone();
+        // This passage's own dashes and quotes, in the document's proportions.
+        let found = |glyph: fn(&str) -> usize| -> u32 {
+            let tokens = sentences.iter().flat_map(|s| &s.tokens);
+            tokens.map(|t| glyph(t)).sum::<usize>() as u32
+        };
+        let split = |n: u32, a: &mut u32, b: &mut u32| {
+            let share = *a as f64 / (*a + *b).max(1) as f64;
+            *a = (n as f64 * share).round() as u32;
+            *b = n - *a;
+        };
+        let dashes = found(|t| (t == "--") as usize);
+        split(dashes, &mut signals.em_dashes, &mut signals.double_hyphens);
+        let quotes = found(|t| t.matches(['"', '\'']).count());
+        split(quotes, &mut signals.curly_quotes, &mut signals.straight_quotes);
         Doc {
-            signals: self.signals.clone(),
+            signals,
             para_sentence_counts,
             word_count,
             char_count: 0,
@@ -126,12 +141,12 @@ impl Doc {
     }
 
     /// The feature vector of `window`, a passage of the document whose own
-    /// vector is `parent`. Headings, links and glyph habits are properties of
-    /// the document, so the passage takes those columns from it.
+    /// vector is `parent`. Heading and link rates are properties of the document,
+    /// so the passage takes those columns from it.
     pub fn window_vector(window: &Doc, parent: &[f32], tagger: &Tagger<'_>) -> Vec<f32> {
         let mut v = features::extract(window, tagger);
         for (i, c) in features::interpretable() {
-            if c.family == Family::Structure {
+            if c.family == Family::Structure && c.name.ends_with("_per_1k") {
                 v[i] = parent[i];
             }
         }
@@ -231,6 +246,24 @@ mod tests {
         assert!(parent[i] > 0.0);
         let v = Doc::window_vector(&d.window(5, 15), &parent, &t);
         assert_eq!(v[i], parent[i]);
+    }
+
+    /// A draft with no dash says nothing about which dash its writer prefers, and
+    /// the author's passages have to read the same way to be compared with it.
+    #[test]
+    fn a_window_has_the_glyph_habits_it_would_have_as_a_draft() {
+        let t = crate::tagger::embedded();
+        let (plain, marked) = ("The cat sat on the mat.", "He said \u{201c}no\u{201d} \u{2014} twice.");
+        let d = parse(&format!("{plain} {marked} {marked}"));
+        let parent = features::extract(&d, &t);
+        for (text, at) in [(plain, 0), (marked, 1)] {
+            let window = Doc::window_vector(&d.window(at, at + 1), &parent, &t);
+            let draft = features::extract(&parse(text), &t);
+            for name in ["em_dash_pref", "curly_quote_pref"] {
+                let i = features::index_of(name).unwrap();
+                assert_eq!(window[i], draft[i], "{name} of {text:?}");
+            }
+        }
     }
 
     #[test]
