@@ -229,8 +229,14 @@ pub fn registry() -> &'static Vec<Column> {
     })
 }
 
-/// Identity of the registry. Any change to names, order, or block sizes changes
-/// this, which invalidates stored vectors by design.
+/// Raise this whenever the same text would give a column a different value:
+/// normalization, segmentation, tokenization or a formula. Nothing else detects
+/// such a change, and old vectors would be compared with new ones.
+pub const EXTRACTOR_VERSION: u32 = 2;
+
+/// Identity of the registry and of how it is computed. Any change to names,
+/// order, block sizes, word lists or `EXTRACTOR_VERSION` changes this, which
+/// invalidates stored vectors by design.
 pub fn schema_version() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
     *V.get_or_init(|| {
@@ -238,7 +244,13 @@ pub fn schema_version() -> u64 {
         for c in registry() {
             h = h.text(&c.name).byte(0xff);
         }
-        h.get()
+        for list in wordlists::LEXICONS.iter().chain(crate::segment::LEXICONS) {
+            for w in *list {
+                h = h.text(w).byte(0xff);
+            }
+            h = h.byte(0xfe);
+        }
+        h.bytes(&EXTRACTOR_VERSION.to_le_bytes()).get()
     })
 }
 
