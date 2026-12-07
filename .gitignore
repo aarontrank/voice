@@ -18,6 +18,10 @@
 # Interrupted writes.
 *.bin.tmp
 
+# Agents' working notes.
+/.plans/
+/.orchestration/
+
 # macOS.
 .DS_Store
 

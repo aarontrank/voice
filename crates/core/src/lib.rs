@@ -17,6 +17,7 @@ pub mod tagger;
 
 pub use error::{Error, Result};
 pub mod doc;
+pub mod exemplars;
 pub mod extract;
 pub mod features;
 pub mod idiolect;

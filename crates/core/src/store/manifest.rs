@@ -92,6 +92,18 @@ impl Manifest {
                     .execute(&format!("ALTER TABLE docs ADD COLUMN {col} {decl}"), [])?;
             }
         }
+        // `remap_rows` used to give every short document row 0. Looked for first
+        // because an UPDATE takes the write lock even when it changes nothing.
+        let damaged = "too_short = 1 AND row >= 0";
+        let found: bool = self.conn.query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM docs WHERE {damaged})"),
+            [],
+            |r| r.get(0),
+        )?;
+        if found {
+            self.conn
+                .execute(&format!("UPDATE docs SET row = -1 WHERE {damaged}"), [])?;
+        }
         Ok(())
     }
 
@@ -243,15 +255,16 @@ impl Manifest {
 
     pub fn remap_rows(&self, mapping: &[(usize, usize)]) -> Result<()> {
         // Two passes through a negative staging range: rewriting rows in place
-        // would transiently collide with rows not yet moved.
+        // would transiently collide with rows not yet moved. The range starts at
+        // -2 because -1 marks a document with no vector.
         let tx = self.conn.unchecked_transaction()?;
         for (old, new) in mapping {
             tx.execute(
                 "UPDATE docs SET row = ?1 WHERE row = ?2",
-                params![-(*new as i64) - 1, *old as i64],
+                params![-(*new as i64) - 2, *old as i64],
             )?;
         }
-        tx.execute("UPDATE docs SET row = -row - 1 WHERE row < 0", [])?;
+        tx.execute("UPDATE docs SET row = -row - 2 WHERE row < -1", [])?;
         tx.commit()?;
         Ok(())
     }
