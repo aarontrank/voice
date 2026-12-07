@@ -50,6 +50,9 @@ pub struct Profile {
     /// (§10.3). The verbatim cap is set above this rather than at a constant.
     #[serde(default)]
     pub verbatim_self_overlap_p95: f64,
+    /// Documents that share over half their long runs with one other document.
+    #[serde(default)]
+    pub near_duplicates: usize,
     /// Sub-profiles for tags with enough behind them to be worth conditioning on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub registers: Vec<Register>,
@@ -249,6 +252,7 @@ impl Profile {
             features,
             idiolect: Default::default(),
             verbatim_self_overlap_p95: 0.0,
+            near_duplicates: 0,
             registers: Vec::new(),
         }
     }
@@ -344,6 +348,7 @@ pub fn rebuild_full(
     let mut overlaps = index.self_overlaps();
     overlaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     p.verbatim_self_overlap_p95 = percentile(&overlaps, 0.95);
+    p.near_duplicates = index.near_duplicate_count();
     index.save(&store.dir.join("verbatim.bin"))?;
 
     let path = store.profile_path();
@@ -358,7 +363,11 @@ pub fn load(store: &ProfileStore) -> Result<Option<Profile>> {
         return Ok(None);
     }
     let s = crate::error::io(std::fs::read_to_string(&p), &p)?;
-    Ok(Some(serde_json::from_str(&s)?))
+    let mut p: Profile = serde_json::from_str(&s)?;
+    if p.idiolect.version != crate::idiolect::VERSION {
+        p.idiolect = Default::default();
+    }
+    Ok(Some(p))
 }
 
 #[cfg(test)]
@@ -403,6 +412,7 @@ mod tests {
             features: vec![],
             idiolect: Default::default(),
             verbatim_self_overlap_p95: 0.0,
+            near_duplicates: 0,
             registers: Vec::new(),
         };
         assert!(mk(3, 3_000).below_scoring_floor());
