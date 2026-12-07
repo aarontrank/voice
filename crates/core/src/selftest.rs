@@ -10,9 +10,8 @@
 //! It builds its corpus in a temp directory and removes it afterwards, so it
 //! never touches the user's archive.
 
-use crate::calibrate::{self, CalibrationInput};
+use crate::calibrate;
 use crate::store::manifest::Filter;
-use crate::store::vectors::Vectors;
 use crate::{background, features, ingest, normalize, profile, score, store, tagger};
 
 pub struct Check {
@@ -59,7 +58,8 @@ const STRANGER: &str = "The implementation of comprehensive documentation standa
 
 fn document(seed: usize) -> String {
     let mut out = format!("# Entry {seed}\n\n");
-    for p in 0..4 {
+    // Long enough for 14 of these to clear the 15,000-word scoring floor.
+    for p in 0..12 {
         for k in 0..VOICE.len() {
             out.push_str(VOICE[(seed + p + k) % VOICE.len()]);
             out.push(' ');
@@ -188,19 +188,14 @@ pub fn run() -> Report {
         format!("{} feature columns", p.features.len()),
     ));
 
-    let docs = ps.manifest.list(&Filter::default()).unwrap_or_default();
-    let vectors = Vectors::load(
-        &ps.vectors_path(),
-        features::schema_version(),
-        features::N_FEATURES,
-    )
-    .unwrap_or_else(|_| Vectors::new(features::schema_version(), features::N_FEATURES));
-    let cal = calibrate::calibrate(&CalibrationInput {
-        docs: &docs,
-        vectors: &vectors,
-        background: &bg,
-        seed: calibrate::DEFAULT_SEED,
-    });
+    let cal = match calibrate::recalibrate(&ps, &Filter::default(), &bg, calibrate::DEFAULT_SEED) {
+        Ok(set) => set.main,
+        Err(e) => {
+            checks.push(check("calibrate", false, e.to_string()));
+            cleanup();
+            return Report { checks, workdir: dir.clone() };
+        }
+    };
     checks.push(check(
         "calibrate",
         cal.usable && cal.auc >= 0.9,

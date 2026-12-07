@@ -27,6 +27,12 @@ pub fn embedded() -> Tagger<'static> {
     Tagger::load(MODEL_BYTES).expect("embedded tagger model is valid")
 }
 
+/// Lets the crate compile for `train-tagger`, which produces the model.
+#[cfg(not(feature = "embedded-model"))]
+pub fn embedded() -> Tagger<'static> {
+    panic!("this build has no embedded tagger")
+}
+
 /// Coarse UPOS for a PTB tag, for the feature families that want the coarse view.
 pub fn upos(ptb: &str) -> &'static str {
     match ptb {

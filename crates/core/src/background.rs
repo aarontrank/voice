@@ -10,8 +10,10 @@
 use crate::error::{io, Error, Result};
 use crate::features;
 use crate::store::vectors::Vectors;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Per-feature reference statistics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,11 +36,43 @@ pub struct BackgroundStats {
     /// common head is kept as strings.
     #[serde(default)]
     pub common: Vec<(String, u32)>,
+    /// Which document each impostor row came from. Rows sharing a source are
+    /// copies of one text. Empty when every row is its own source.
+    #[serde(default)]
+    pub sources: Vec<u32>,
+}
+
+/// Passages cut from background documents at the lengths calibration uses, so
+/// that other people's writing is measured at the same length as the author's.
+pub struct Windows {
+    pub meta: Vec<WindowMeta>,
+    /// One row per `meta` entry.
+    pub vectors: Vectors,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowMeta {
+    /// The calibration length this passage stands for.
+    pub length: u32,
+    pub words: u32,
+    /// Matches `BackgroundStats::sources`, or the row number when that is empty.
+    pub source: u32,
+}
+
+impl Windows {
+    pub fn empty() -> Windows {
+        Windows {
+            meta: Vec::new(),
+            vectors: Vectors::new(features::schema_version(), features::N_FEATURES),
+        }
+    }
 }
 
 pub struct Background {
     pub stats: BackgroundStats,
     pub impostors: Vectors,
+    /// Empty for a background that predates them.
+    pub windows: Windows,
     /// How often phrases occur in writing generally (§6.8). Empty when the
     /// background predates the table; keyness then simply reports nothing
     /// rather than inventing expectations.
@@ -46,6 +80,7 @@ pub struct Background {
     /// True when this is the corpus shipped with the tool rather than one the
     /// user built from their own reading (D4). Reports say so.
     pub is_bootstrap: bool,
+    floored_sd: OnceLock<Vec<f32>>,
 }
 
 #[cfg(feature = "embedded-background")]
@@ -54,6 +89,10 @@ static BOOTSTRAP_STATS: &str = include_str!("../../../assets/background_stats.js
 static BOOTSTRAP_IMPOSTORS: &[u8] = include_bytes!("../../../assets/background_impostors.bin");
 #[cfg(feature = "embedded-background")]
 static BOOTSTRAP_PHRASES: &[u8] = include_bytes!("../../../assets/background_phrases.bin");
+#[cfg(feature = "embedded-background")]
+static BOOTSTRAP_WINDOWS: &[u8] = include_bytes!("../../../assets/background_windows.bin");
+#[cfg(feature = "embedded-background")]
+static BOOTSTRAP_WINDOW_META: &str = include_str!("../../../assets/background_windows.json");
 
 fn stats_path(root: &Path) -> PathBuf {
     root.join("background").join("stats.json")
@@ -68,6 +107,23 @@ fn phrases_path(root: &Path) -> PathBuf {
 }
 
 impl Background {
+    pub fn new(
+        stats: BackgroundStats,
+        impostors: Vectors,
+        windows: Windows,
+        phrases: crate::phrases::PhraseTable,
+        is_bootstrap: bool,
+    ) -> Background {
+        Background {
+            stats,
+            impostors,
+            windows,
+            phrases,
+            is_bootstrap,
+            floored_sd: OnceLock::new(),
+        }
+    }
+
     /// Prefers a user-built background; falls back to the bootstrap.
     pub fn load(root: &Path) -> Result<Background> {
         let sp = stats_path(root);
@@ -86,12 +142,13 @@ impl Background {
                 .ok()
                 .and_then(|b| crate::phrases::PhraseTable::from_bytes(&b))
                 .unwrap_or_default();
-            return Ok(Background {
+            return Ok(Background::new(
                 stats,
                 impostors,
+                Windows::empty(),
                 phrases,
-                is_bootstrap: false,
-            });
+                false,
+            ));
         }
         Self::bootstrap()
     }
@@ -111,12 +168,11 @@ impl Background {
         let impostors = Vectors::from_bytes(BOOTSTRAP_IMPOSTORS, current, features::N_FEATURES)?;
         let phrases =
             crate::phrases::PhraseTable::from_bytes(BOOTSTRAP_PHRASES).unwrap_or_default();
-        Ok(Background {
-            stats,
-            impostors,
-            phrases,
-            is_bootstrap: true,
-        })
+        let windows = Windows {
+            meta: serde_json::from_str(BOOTSTRAP_WINDOW_META)?,
+            vectors: Vectors::from_bytes(BOOTSTRAP_WINDOWS, current, features::N_FEATURES)?,
+        };
+        Ok(Background::new(stats, impostors, windows, phrases, true))
     }
 
     #[cfg(not(feature = "embedded-background"))]
@@ -126,14 +182,47 @@ impl Background {
         ))
     }
 
-    /// Standard deviations are floored before use. A feature that happens to be
-    /// near-constant across the background would otherwise divide a small
-    /// difference by a near-zero denominator and dominate the whole distance.
+    /// How much each column varies between writers, never below the quietest
+    /// tenth of its own family. A column the background hardly ever uses (a
+    /// heading, "thence") would otherwise divide one occurrence by almost
+    /// nothing and outweigh every other column together.
+    pub fn floored_sd(&self) -> &[f32] {
+        self.floored_sd.get_or_init(|| {
+            let registry = features::registry();
+            let mut sd = self.stats.sd.clone();
+            sd.resize(registry.len(), 0.0);
+            let mut floors: Vec<(features::Family, f32)> = Vec::new();
+            for (i, c) in registry.iter().enumerate() {
+                let known = floors.iter().find(|(f, _)| *f == c.family).map(|x| x.1);
+                let floor = known.unwrap_or_else(|| {
+                    let mut seen: Vec<f64> = registry
+                        .iter()
+                        .zip(&self.stats.sd)
+                        .filter(|(o, sd)| o.family == c.family && **sd > 0.0)
+                        .map(|(_, sd)| *sd as f64)
+                        .collect();
+                    seen.sort_by(f64::total_cmp);
+                    let floor = (crate::calibrate::percentile(&seen, 0.10) as f32).max(1e-4);
+                    floors.push((c.family, floor));
+                    floor
+                });
+                sd[i] = sd[i].max(floor);
+            }
+            sd
+        })
+    }
+
+    /// A value in background standard deviations, clipped so that no single
+    /// column decides a comparison.
     pub fn z(&self, feature: usize, value: f32) -> f32 {
-        let m = self.stats.mean.get(feature).copied().unwrap_or(0.0);
-        let s = self.stats.sd.get(feature).copied().unwrap_or(0.0);
-        let denom = s.max(1e-4);
-        (value - m) / denom
+        let mean = self.stats.mean.get(feature).copied().unwrap_or(0.0);
+        let sd = self.floored_sd().get(feature).copied().unwrap_or(1.0);
+        ((value - mean) / sd).clamp(-3.0, 3.0)
+    }
+
+    /// The document impostor row `row` came from.
+    pub fn source(&self, row: usize) -> u32 {
+        self.stats.sources.get(row).copied().unwrap_or(row as u32)
     }
 
     pub fn adequacy(&self) -> Vec<String> {
@@ -143,6 +232,13 @@ impl Background {
                 "using the bootstrap corpus shipped with the tool; scores are provisional \
                  until you build a suitable independent reference corpus (--build-background). \
                  Its document count does not establish author diversity; modern web prose is not a validated literary reference"
+                    .into(),
+            );
+        }
+        if self.windows.meta.is_empty() {
+            notes.push(
+                "no passages cut to length: pass marks for short drafts compare against whole \
+                 documents by other people"
                     .into(),
             );
         }
@@ -210,6 +306,7 @@ pub fn build(source: &str, authors: usize, words: u64, vectors: &Vectors) -> Bac
         mean,
         sd,
         common: Vec::new(),
+        sources: Vec::new(),
     }
 }
 
@@ -276,6 +373,58 @@ pub fn vectors_from_texts<I: IntoIterator<Item = String>>(
         phrase_total,
         docs,
     }
+}
+
+/// Cuts the passages calibration compares against, spread evenly over the
+/// documents `vectors_from_texts` keeps. A passage's source is its document's row.
+pub fn windows_from_texts(texts: &[String], tagger: &crate::tagger::Tagger<'_>) -> Windows {
+    use crate::calibrate::windows::{spread, LENGTHS};
+    use crate::doc::Doc;
+    const PER_LENGTH: usize = 200;
+
+    let opts = crate::normalize::Options::default();
+    let kept: Vec<(&String, usize)> = texts
+        .par_iter()
+        .map(|t| (t, Doc::from_raw(t, &opts, tagger).word_count))
+        .filter(|(_, words)| *words >= crate::ingest::MIN_WORDS)
+        .map(|(t, words)| (t, words as usize))
+        .collect();
+    let counts = LENGTHS.map(|length| {
+        let room: Vec<usize> = kept.iter().map(|(_, words)| words / length).collect();
+        spread(&room, PER_LENGTH)
+    });
+    let cut: Vec<(WindowMeta, Vec<f32>)> = kept
+        .par_iter()
+        .enumerate()
+        .flat_map_iter(|(row, (text, _))| {
+            let mut out = Vec::new();
+            if counts.iter().all(|c| c[row] == 0) {
+                return out;
+            }
+            let doc = Doc::from_raw(text, &opts, tagger);
+            let parent = features::extract(&doc, tagger);
+            // Golden-ratio steps, so that passages come from all over documents.
+            let phase = (row as f64 * 0.618_033_988_749_895).fract();
+            for (length, count) in LENGTHS.iter().zip(&counts) {
+                for (a, b) in doc.passages(*length, count[row], phase) {
+                    let w = doc.window(a, b);
+                    let meta = WindowMeta {
+                        length: *length as u32,
+                        words: w.word_count as u32,
+                        source: row as u32,
+                    };
+                    out.push((meta, Doc::window_vector(&w, &parent, tagger)));
+                }
+            }
+            out
+        })
+        .collect();
+    let mut windows = Windows::empty();
+    for (meta, v) in cut {
+        windows.meta.push(meta);
+        windows.vectors.push(&v);
+    }
+    windows
 }
 
 /// Reads every text file under `dir` (recursively) as one background document.

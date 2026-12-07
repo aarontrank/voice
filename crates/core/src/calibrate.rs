@@ -15,15 +15,28 @@ use crate::background::Background;
 use crate::error::Result;
 use crate::features;
 use crate::profile::Stats;
-use crate::score;
+use crate::score::{self, Rounds};
 use crate::store::manifest::DocRecord;
 use crate::store::vectors::Vectors;
 use crate::store::ProfileStore;
+use fusion::Fusion;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-/// Impostors sampled from the background pool per calibration run.
-const IMPOSTOR_SAMPLE: usize = 300;
+mod fusion;
+pub mod windows;
+
+/// Whole background documents used at each length when the background has no
+/// passages cut to length.
+const IMPOSTOR_SAMPLE: usize = 200;
+/// Populations a length needs before it gets a fit of its own.
+const MIN_GENUINE: usize = 8;
+const MIN_IMPOSTOR: usize = 30;
+/// The draft length a calibration's summary fields describe.
+const SUMMARY_WORDS: usize = 400;
+/// D11: what a corpus, and one register of it, must hold before it is scored.
+const FLOOR: (usize, u64) = (10, 15_000);
+const REGISTER_FLOOR: (usize, u64) = (8, 5_000);
 pub const DEFAULT_SEED: u64 = 20_260_827;
 
 /// Precomputed column sums, so excluding one document costs O(features) rather
@@ -85,30 +98,28 @@ impl<'a> LeaveOneOut<'a> {
         self.vectors.row(*self.rows.get(i)?)
     }
 
-    /// Statistics over every document except `skip`. Matches `Profile::build`'s
+    pub fn stats_excluding(&self, skip: Option<usize>) -> Stats {
+        self.stats_without(skip.as_slice())
+    }
+
+    /// Statistics over every document not in `skip`. Matches `Profile::build`'s
     /// weighting exactly, or the genuine distribution would be calibrated
     /// against a differently-computed profile than the one used at scoring time.
-    pub fn stats_excluding(&self, skip: Option<usize>) -> Stats {
+    pub fn stats_without(&self, skip: &[usize]) -> Stats {
         let cols = features::N_FEATURES;
         let mut out = Stats::zeros(cols);
-        let (mut w_i, mut row_i) = (0.0f64, None);
-        if let Some(i) = skip {
-            w_i = self.weights.get(i).copied().unwrap_or(0.0);
-            row_i = self.row(i);
-        }
-        let n = if skip.is_some() {
-            self.rows.len().saturating_sub(1)
-        } else {
-            self.rows.len()
-        };
-        let sw = self.sum_w - w_i;
+        let n = self.rows.len().saturating_sub(skip.len());
+        let sw = self.sum_w - skip.iter().map(|i| self.weights[*i]).sum::<f64>();
         if n == 0 || sw <= 0.0 {
             return out;
         }
         for c in 0..cols {
-            let x_i = row_i.and_then(|r| r.get(c)).copied().unwrap_or(0.0) as f64;
-            let s1 = self.sum_wx[c] - w_i * x_i;
-            let s2 = self.sum_wx2[c] - w_i * x_i * x_i;
+            let (mut s1, mut s2) = (self.sum_wx[c], self.sum_wx2[c]);
+            for i in skip {
+                let x = self.row(*i).map_or(0.0, |r| r[c] as f64);
+                s1 -= self.weights[*i] * x;
+                s2 -= self.weights[*i] * x * x;
+            }
             let mean = s1 / sw;
             let var_pop = (s2 / sw - mean * mean).max(0.0);
             let var = if n > 1 {
@@ -146,57 +157,183 @@ pub struct Calibration {
     pub n_genuine: usize,
     pub n_impostor: usize,
     pub seed: u64,
-    /// Platt coefficients over [delta_cosine, deviation, impostor].
-    pub weights: [f64; 3],
-    pub bias: f64,
+    // Everything from here to `genuine_deviation_p90` describes a 400-word
+    // draft. Scoring uses `by_length`.
     pub auc: f64,
     pub eer: f64,
     pub score_at_far5: u8,
     pub score_at_far1: u8,
     /// D10: the bar a candidate must clear, derived from the author's own weaker
-    /// documents rather than picked as a constant.
+    /// passages rather than picked as a constant.
     pub recommended_threshold: u8,
-    /// LOO posteriors, kept so `--verify` can size its tolerance against how
-    /// much this profile legitimately moves (§10.2).
-    pub genuine_scores: Vec<f64>,
     pub genuine_sd: f64,
-    /// Weighted deviation of the author's own documents against their own
+    /// Weighted deviation of the author's own passages against their own
     /// profile. §10.2 uses this to tell an agent when it has closed the gap as
     /// far as the author's own writing does, and should stop editing.
-    pub genuine_deviation_mean: f64,
     pub genuine_deviation_p90: f64,
     /// False when the fit had too little to work with; the CLI refuses to print
     /// a score rather than printing an uncalibrated one.
     pub usable: bool,
     pub notes: Vec<String>,
-    /// Per-profile family weights (D7), fitted when the corpus is large enough
-    /// to support it. `None` means the fixed defaults are in use.
+    /// Shortest first. Empty in a file written before lengths were calibrated
+    /// separately; `load_fresh` rejects such a file.
     #[serde(default)]
-    pub family_weights: Option<[f64; 9]>,
+    pub by_length: Vec<LengthFit>,
 }
 
-/// D7's floor. Fitting nine weights against a handful of leave-one-out points
-/// finds noise, so below this the defaults stand.
-pub const WEIGHT_FIT_MIN_DOCS: usize = 20;
+/// What the author's own passages of one length look like, and how to score a
+/// draft of that length. Short text is noisier than long text, so a distance
+/// that is ordinary at 100 words is a clear mismatch at 1,600.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LengthFit {
+    pub words: usize,
+    /// The length `fusion` was fitted at: another one when too little of other
+    /// people's writing is this long.
+    pub fitted_at: usize,
+    pub fusion: Fusion,
+    /// Log-odds that 75% of the author's own passages reach.
+    pub pass: f64,
+    /// Log-odds that 5% of other people's passages reach.
+    pub far5: f64,
+    pub deviation_mean: f64,
+    pub deviation_p90: f64,
+    pub scalar: ScalarStats,
+}
 
-/// Fitted weights are averaged with the defaults rather than used raw. The
-/// measured gain is real but modest (+0.037 AUC across six authors), and
-/// shrinkage keeps a profile that fits badly from ending up worse than one that
-/// never fitted at all.
-const SHRINKAGE: f64 = 0.5;
+/// The interpretable columns of the author's passages of one length.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScalarStats {
+    pub mean: Vec<f64>,
+    pub sd: Vec<f64>,
+    pub p10: Vec<f64>,
+    pub p90: Vec<f64>,
+}
 
-impl Calibration {
-    pub fn posterior(&self, raw: &Raw) -> f64 {
-        let x = raw.as_array();
-        let mut z = self.bias;
-        for i in 0..3 {
-            z += self.weights[i] * x[i];
+impl ScalarStats {
+    fn of(vectors: &[&[f32]]) -> ScalarStats {
+        let n = vectors.len() as f64;
+        let mut out = ScalarStats {
+            mean: Vec::new(),
+            sd: Vec::new(),
+            p10: Vec::new(),
+            p90: Vec::new(),
+        };
+        for c in 0..features::N_SCALAR {
+            let mut xs: Vec<f64> = vectors.iter().map(|v| v[c] as f64).collect();
+            xs.sort_by(f64::total_cmp);
+            let mean = xs.iter().sum::<f64>() / n;
+            let var = xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0);
+            out.mean.push(mean);
+            out.sd.push(var.sqrt());
+            out.p10.push(percentile(&xs, 0.10));
+            out.p90.push(percentile(&xs, 0.90));
         }
-        1.0 / (1.0 + (-z).exp())
+        out
     }
 
-    pub fn score(&self, raw: &Raw) -> u8 {
-        (self.posterior(raw) * 100.0).round().clamp(0.0, 100.0) as u8
+    /// `whole`, with the interpretable columns replaced by these.
+    fn over(&self, whole: &Stats) -> Stats {
+        let mut out = whole.clone();
+        for (to, from) in [
+            (&mut out.mean, &self.mean),
+            (&mut out.sd, &self.sd),
+            (&mut out.p10, &self.p10),
+            (&mut out.p90, &self.p90),
+        ] {
+            to[..from.len()].copy_from_slice(from);
+        }
+        out
+    }
+}
+
+pub(crate) fn sigmoid(logit: f64) -> f64 {
+    1.0 / (1.0 + (-logit).exp())
+}
+
+fn points(logit: f64) -> u8 {
+    (sigmoid(logit) * 100.0).round() as u8
+}
+
+impl Calibration {
+    fn unusable(seed: u64, notes: Vec<String>) -> Calibration {
+        Calibration {
+            schema_version: features::schema_version(),
+            built_at: crate::date::today(),
+            n_genuine: 0,
+            n_impostor: 0,
+            seed,
+            auc: 0.5,
+            eer: 0.5,
+            score_at_far5: 0,
+            score_at_far1: 0,
+            recommended_threshold: 0,
+            genuine_sd: 0.0,
+            genuine_deviation_p90: 0.0,
+            usable: false,
+            notes,
+            by_length: Vec::new(),
+        }
+    }
+
+    /// The fits on either side of a draft length, and how far between them it
+    /// falls on a log scale. Past either end, the end fit stands for both.
+    fn around(&self, words: u64) -> Option<(&LengthFit, &LengthFit, f64)> {
+        let above = self.by_length.iter().position(|f| f.words as u64 >= words);
+        let hi = above.unwrap_or(self.by_length.len().checked_sub(1)?);
+        let lo = if above.is_some() { hi.saturating_sub(1) } else { hi };
+        let (lo, hi) = (&self.by_length[lo], &self.by_length[hi]);
+        let ln = |w: f64| w.max(1.0).ln();
+        let (a, b) = (ln(lo.words as f64), ln(hi.words as f64));
+        let share = if b > a {
+            ((ln(words as f64) - a) / (b - a)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Some((lo, hi, share))
+    }
+
+    /// Reads a quantity off the fits at a draft length. `None` without any.
+    pub fn at(&self, words: u64, value: impl Fn(&LengthFit) -> f64) -> Option<f64> {
+        let (lo, hi, share) = self.around(words)?;
+        Some(value(lo) * (1.0 - share) + value(hi) * share)
+    }
+
+    /// The author's statistics as a draft of this length should be measured
+    /// against: the interpretable columns as they run in passages this long, the
+    /// wide blocks from whole documents.
+    pub fn stats_at(&self, words: u64, whole: &Stats) -> Stats {
+        let Some((lo, hi, share)) = self.around(words) else {
+            return whole.clone();
+        };
+        let mix = |a: &[f64], b: &[f64]| -> Vec<f64> {
+            a.iter().zip(b).map(|(a, b)| a * (1.0 - share) + b * share).collect()
+        };
+        ScalarStats {
+            mean: mix(&lo.scalar.mean, &hi.scalar.mean),
+            sd: mix(&lo.scalar.sd, &hi.scalar.sd),
+            p10: mix(&lo.scalar.p10, &hi.scalar.p10),
+            p90: mix(&lo.scalar.p90, &hi.scalar.p90),
+        }
+        .over(whole)
+    }
+
+    /// `None` when this calibration cannot support a score (D11).
+    pub fn score(&self, raw: &Raw, words: u64) -> Option<u8> {
+        self.read(words, |f| f.fusion.logit(raw))
+    }
+
+    /// The score that 75% of the author's own writing of this length reaches.
+    pub fn pass_mark(&self, words: u64) -> Option<u8> {
+        self.read(words, |f| f.pass)
+    }
+
+    /// The score that 5% of other people's writing of this length reaches.
+    pub fn far5(&self, words: u64) -> Option<u8> {
+        self.read(words, |f| f.far5)
+    }
+
+    fn read(&self, words: u64, logit: impl Fn(&LengthFit) -> f64) -> Option<u8> {
+        self.at(words, logit).filter(|_| self.usable).map(points)
     }
 
     /// §7.5 step 5: say plainly when 0-100 does not mean much on this profile,
@@ -214,185 +351,6 @@ impl Calibration {
             "poor"
         }
     }
-}
-
-/// Ridge-regularized IRLS with Platt's target correction.
-///
-/// Two guards against the same failure. When the classes are perfectly
-/// separated — which happens routinely here, because a distinctive author is
-/// genuinely unlike a random background writer — the unpenalized likelihood
-/// pushes the weights to infinity and every posterior collapses to exactly 0 or
-/// 1. The consequences are not cosmetic: D10's pass mark is the 25th percentile
-/// of genuine scores, so it saturates at 100 and *every* real draft fails, while
-/// the score itself stops carrying any information about degree of match.
-///
-/// Platt's fix is to regress toward `(N+ + 1)/(N+ + 2)` and `1/(N- + 2)` rather
-/// than hard 1 and 0, which keeps the fit finite and the probabilities honest
-/// about how much evidence actually stands behind them.
-fn fit_logistic(x: &[[f64; 3]], y: &[f64], ridge: f64) -> ([f64; 3], f64) {
-    let n = x.len();
-    let mut w = [0.0f64; 3];
-    let mut b = 0.0f64;
-    if n == 0 {
-        return (w, b);
-    }
-
-    let n_pos = y.iter().filter(|v| **v > 0.5).count() as f64;
-    let n_neg = y.len() as f64 - n_pos;
-    let t_pos = (n_pos + 1.0) / (n_pos + 2.0);
-    let t_neg = 1.0 / (n_neg + 2.0);
-    let y: Vec<f64> = y
-        .iter()
-        .map(|v| if *v > 0.5 { t_pos } else { t_neg })
-        .collect();
-    let y = &y[..];
-
-    for _ in 0..50 {
-        // Gradient and Hessian of the penalized log-likelihood.
-        let mut grad = [0.0f64; 4];
-        let mut hess = [[0.0f64; 4]; 4];
-        for (xi, yi) in x.iter().zip(y.iter()) {
-            let mut z = b;
-            for j in 0..3 {
-                z += w[j] * xi[j];
-            }
-            let p = 1.0 / (1.0 + (-z).exp());
-            let r = p * (1.0 - p);
-            let e = *yi - p;
-            let feats = [xi[0], xi[1], xi[2], 1.0];
-            for a in 0..4 {
-                grad[a] += e * feats[a];
-                for c in 0..4 {
-                    hess[a][c] -= r * feats[a] * feats[c];
-                }
-            }
-        }
-        for a in 0..3 {
-            grad[a] -= ridge * w[a];
-            hess[a][a] -= ridge;
-        }
-
-        // Solve hess * step = -grad by Gauss-Jordan with partial pivoting.
-        let mut m = [[0.0f64; 5]; 4];
-        for a in 0..4 {
-            for c in 0..4 {
-                m[a][c] = -hess[a][c];
-            }
-            m[a][4] = grad[a];
-        }
-        let mut ok = true;
-        for col in 0..4 {
-            let mut piv = col;
-            for r in col + 1..4 {
-                if m[r][col].abs() > m[piv][col].abs() {
-                    piv = r;
-                }
-            }
-            if m[piv][col].abs() < 1e-12 {
-                ok = false;
-                break;
-            }
-            m.swap(col, piv);
-            let d = m[col][col];
-            for c in col..5 {
-                m[col][c] /= d;
-            }
-            for r in 0..4 {
-                if r == col {
-                    continue;
-                }
-                let f = m[r][col];
-                if f == 0.0 {
-                    continue;
-                }
-                for c in col..5 {
-                    m[r][c] -= f * m[col][c];
-                }
-            }
-        }
-        if !ok {
-            break;
-        }
-        let step = [m[0][4], m[1][4], m[2][4], m[3][4]];
-        let mut delta = 0.0f64;
-        for a in 0..3 {
-            w[a] += step[a];
-            delta += step[a].abs();
-        }
-        b += step[3];
-        delta += step[3].abs();
-        if !delta.is_finite() {
-            return ([0.0; 3], 0.0);
-        }
-        if delta < 1e-8 {
-            break;
-        }
-    }
-    (w, b)
-}
-
-/// Coordinate ascent on the family weights, maximizing separation between the
-/// author's own documents and the impostor pool.
-///
-/// Validated in `tools/validate` against six authors on held-out books: worth
-/// +0.037 AUC on average, and up to +0.095 for the authors whose voice lives in
-/// an unusual place. What identifies one writer genuinely is not what identifies
-/// another — the earlier assumption that one weighting suits everyone was
-/// convenient rather than true.
-fn fit_family_weights(pos: &[Vec<f64>], neg: &[Vec<f64>], defaults: &[f64; 9]) -> [f64; 9] {
-    let combine = |f: &Vec<f64>, w: &[f64; 9]| -> f64 {
-        let mut num = 0.0;
-        let mut den = 0.0;
-        for i in 0..9 {
-            num += f.get(i).copied().unwrap_or(0.0) * w[i];
-            den += w[i];
-        }
-        if den > 0.0 {
-            num / den
-        } else {
-            0.0
-        }
-    };
-    let separation = |w: &[f64; 9]| -> f64 {
-        let p: Vec<f64> = pos.iter().map(|f| -combine(f, w)).collect();
-        let n: Vec<f64> = neg.iter().map(|f| -combine(f, w)).collect();
-        auc(&p, &n)
-    };
-
-    let mut w = *defaults;
-    let mut best = separation(&w);
-    for _ in 0..6 {
-        let mut improved = false;
-        for i in 0..9 {
-            for mult in [0.5f64, 0.75, 1.5, 2.0] {
-                let mut cand = w;
-                cand[i] = (w[i] * mult).clamp(0.005, 0.6);
-                let total: f64 = cand.iter().sum();
-                for x in cand.iter_mut() {
-                    *x /= total;
-                }
-                let s = separation(&cand);
-                if s > best + 1e-6 {
-                    best = s;
-                    w = cand;
-                    improved = true;
-                }
-            }
-        }
-        if !improved {
-            break;
-        }
-    }
-
-    let mut out = [0.0f64; 9];
-    for i in 0..9 {
-        out[i] = SHRINKAGE * w[i] + (1.0 - SHRINKAGE) * defaults[i];
-    }
-    let total: f64 = out.iter().sum();
-    for x in out.iter_mut() {
-        *x /= total;
-    }
-    out
 }
 
 /// Area under the ROC curve, by rank. Ties are handled by averaging, which
@@ -428,7 +386,7 @@ fn auc(genuine: &[f64], impostor: &[f64]) -> f64 {
     ((rank_sum - n1 * (n1 + 1.0) / 2.0) / (n1 * n0)).clamp(0.0, 1.0)
 }
 
-fn percentile(sorted: &[f64], p: f64) -> f64 {
+pub(crate) fn percentile(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
     }
@@ -472,207 +430,184 @@ fn eer(genuine: &[f64], impostor: &[f64]) -> f64 {
     (closest.0 + closest.1) / 2.0
 }
 
-fn score_at_far(genuine: &[f64], impostor: &[f64], far: f64) -> u8 {
-    let _ = genuine;
-    let mut sorted = impostor.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let v = percentile(&sorted, 1.0 - far);
-    (v * 100.0).round().clamp(0.0, 100.0) as u8
+fn quantile(xs: &[f64], p: f64) -> f64 {
+    let mut sorted = xs.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    percentile(&sorted, p)
 }
 
-pub struct CalibrationInput<'a> {
-    pub docs: &'a [DocRecord],
-    pub vectors: &'a Vectors,
-    pub background: &'a Background,
-    pub seed: u64,
+/// The documents one calibration covers, with the passages cut from them.
+struct Corpus {
+    docs: Vec<DocRecord>,
+    /// The work each document belongs to; its own sha when that is not known.
+    works: Vec<String>,
+    own: Vec<windows::Own>,
 }
 
-/// Builds the calibration. Runs on every ingest (§13.4).
-pub fn calibrate(input: &CalibrationInput<'_>) -> Calibration {
-    let cols = features::N_FEATURES;
-    let loo = LeaveOneOut::new(input.docs, input.vectors);
-    let mut notes = Vec::new();
-
-    // Impostor pool, background-z-scored once and reused across every round of
-    // every document.
-    let pool_rows = input.background.impostors.rows().min(IMPOSTOR_SAMPLE);
-    let mut pool = Vec::with_capacity(pool_rows * cols);
-    for r in 0..pool_rows {
-        if let Some(v) = input.background.impostors.row(r) {
-            pool.extend(score::z_vector(v, input.background));
-        }
-    }
-
-    let full = loo.stats_excluding(None);
-    let author_z_full = score::z_vector(
-        &full.mean.iter().map(|m| *m as f32).collect::<Vec<f32>>(),
-        input.background,
-    );
-
-    // Both populations parallelize cleanly: every point is independent and its
-    // RNG seed is derived from its index, so results do not depend on how the
-    // work is scheduled (§14). Scorer C dominates the cost here -- roughly a
-    // billion float operations for a few hundred points -- so this is the
-    // difference between calibration being a background detail and a wait.
-    let genuine_pairs: Vec<(Raw, Vec<f64>)> = (0..loo.len())
-        .into_par_iter()
-        .filter_map(|i| {
-            let v = loo.row(i)?;
-            let stats = loo.stats_excluding(Some(i));
-            let d = score::distances(v, &stats, input.background, 0, 0);
-            let author_z = score::z_vector(
-                &stats.mean.iter().map(|m| *m as f32).collect::<Vec<f32>>(),
-                input.background,
-            );
-            let cand_z = score::z_vector(v, input.background);
-            let imp = score::impostor_score(
-                &cand_z,
-                &author_z,
-                &pool,
-                pool_rows,
-                cols,
-                input.seed ^ (i as u64),
-            );
-            Some((
-                Raw {
-                    delta_cosine: d.delta_cosine,
-                    deviation: d.deviation,
-                    impostor: imp,
-                },
-                score::family_vector(&d),
-            ))
-        })
-        .collect();
-
-    let impostor_pairs: Vec<(Raw, Vec<f64>)> = (0..pool_rows)
-        .into_par_iter()
-        .filter_map(|r| {
-            let v = input.background.impostors.row(r)?;
-            let d = score::distances(v, &full, input.background, 0, 0);
-            let cand_z = &pool[r * cols..(r + 1) * cols];
-            let imp = score::impostor_score(
-                cand_z,
-                &author_z_full,
-                &pool,
-                pool_rows,
-                cols,
-                input.seed ^ 0xDEAD_BEEF ^ (r as u64),
-            );
-            Some((
-                Raw {
-                    delta_cosine: d.delta_cosine,
-                    deviation: d.deviation,
-                    impostor: imp,
-                },
-                score::family_vector(&d),
-            ))
-        })
-        .collect();
-
-    let (genuine_raw, genuine_fams): (Vec<Raw>, Vec<Vec<f64>>) = genuine_pairs.into_iter().unzip();
-    let (impostor_raw, impostor_fams): (Vec<Raw>, Vec<Vec<f64>>) =
-        impostor_pairs.into_iter().unzip();
-
-    let mut xs: Vec<[f64; 3]> = Vec::with_capacity(genuine_raw.len() + impostor_raw.len());
-    let mut ys: Vec<f64> = Vec::with_capacity(xs.capacity());
-    for r in &genuine_raw {
-        xs.push(r.as_array());
-        ys.push(1.0);
-    }
-    for r in &impostor_raw {
-        xs.push(r.as_array());
-        ys.push(0.0);
-    }
-
-    let n_genuine = genuine_raw.len();
-    let n_impostor = impostor_raw.len();
-    let usable = n_genuine >= 8 && n_impostor >= 30;
-    if n_genuine < 8 {
-        notes.push(format!(
-            "only {n_genuine} genuine points: a logistic fit over 4 parameters needs more, \
-             so no score is defined (D11)"
-        ));
-    }
-    if n_impostor < 30 {
-        notes.push(format!("only {n_impostor} impostor points available"));
-    }
-
-    let (weights, bias) = if usable {
-        fit_logistic(&xs, &ys, 1e-3)
+/// The documents whose passages must not be judged by statistics that include
+/// them: the whole work when there are enough works to spare one, so that a
+/// passage is not recognized by its characters and setting.
+fn left_out(works: &[String], doc: usize) -> Vec<usize> {
+    let distinct: std::collections::BTreeSet<&String> = works.iter().collect();
+    let same: Vec<usize> = (0..works.len()).filter(|j| works[*j] == works[doc]).collect();
+    if distinct.len() >= 3 && works.len() - same.len() >= 5 {
+        same
     } else {
-        ([0.0; 3], 0.0)
-    };
+        vec![doc]
+    }
+}
 
-    let mut cal = Calibration {
-        schema_version: features::schema_version(),
-        built_at: crate::date::today(),
-        n_genuine,
-        n_impostor,
-        seed: input.seed,
-        weights,
-        bias,
-        auc: 0.5,
-        eer: 0.5,
-        score_at_far5: 0,
-        score_at_far1: 0,
-        recommended_threshold: 0,
-        family_weights: None,
-        genuine_scores: Vec::new(),
-        genuine_sd: 0.0,
-        genuine_deviation_mean: 0.0,
-        genuine_deviation_p90: 0.0,
-        usable,
-        notes,
-    };
+/// The author's passages and other people's at one length, as raw scores.
+struct Population {
+    words: usize,
+    genuine: Vec<Raw>,
+    impostor: Vec<Raw>,
+    scalar: ScalarStats,
+}
 
-    // D7: fit family weights when there is enough evidence to support nine of
-    // them, then shrink toward the defaults.
-    if usable && n_genuine >= WEIGHT_FIT_MIN_DOCS {
-        cal.family_weights = Some(fit_family_weights(
-            &genuine_fams,
-            &impostor_fams,
-            &score::default_family_weights(),
-        ));
+fn populations(c: &Corpus, vectors: &Vectors, bg: &Background, rounds: &Rounds) -> Vec<Population> {
+    let loo = LeaveOneOut::new(&c.docs, vectors);
+    let without: Vec<Vec<usize>> = (0..c.docs.len()).map(|i| left_out(&c.works, i)).collect();
+    let full = loo.stats_without(&[]);
+    let full_z = score::mean_z(&full, bg);
+
+    let mut out = Vec::new();
+    for words in windows::LENGTHS {
+        let own: Vec<&windows::Own> = c.own.iter().filter(|w| w.length == words).collect();
+        if own.len() < MIN_GENUINE {
+            continue;
+        }
+        let genuine = own
+            .par_iter()
+            .map(|w| {
+                let skip = &without[w.doc];
+                let whole = loo.stats_without(skip);
+                let rest: Vec<&[f32]> = own
+                    .iter()
+                    .filter(|o| !skip.contains(&o.doc))
+                    .map(|o| &o.vector[..])
+                    .collect();
+                let author_z = score::mean_z(&whole, bg);
+                let stats = if rest.len() >= MIN_GENUINE {
+                    ScalarStats::of(&rest).over(&whole)
+                } else {
+                    whole
+                };
+                score::measure(&w.vector, &stats, &author_z, bg, rounds, None)
+            })
+            .collect();
+
+        let scalar = ScalarStats::of(&own.iter().map(|w| &w.vector[..]).collect::<Vec<_>>());
+        let stats = scalar.over(&full);
+        let impostor = others(bg, words)
+            .into_par_iter()
+            .map(|(v, source)| score::measure(v, &stats, &full_z, bg, rounds, Some(source)))
+            .collect();
+        out.push(Population {
+            words,
+            genuine,
+            impostor,
+            scalar,
+        });
+    }
+    out
+}
+
+/// Other people's writing at one length, with the document each piece is from.
+fn others(bg: &Background, words: usize) -> Vec<(&[f32], u32)> {
+    if bg.windows.meta.is_empty() {
+        let rows = bg.impostors.rows();
+        return windows::spread(&vec![1; rows], IMPOSTOR_SAMPLE)
+            .iter()
+            .enumerate()
+            .filter(|(_, take)| **take > 0)
+            .filter_map(|(r, _)| Some((bg.impostors.row(r)?, bg.source(r))))
+            .collect();
+    }
+    let meta = bg.windows.meta.iter().enumerate();
+    meta.filter(|(_, m)| m.length as usize == words)
+        .filter_map(|(i, m)| Some((bg.windows.vectors.row(i)?, m.source)))
+        .collect()
+}
+
+/// Of `lengths`, the one nearest to `words` on a log scale.
+fn nearest(lengths: impl Iterator<Item = usize>, words: usize) -> Option<usize> {
+    let distance = |w: usize| (w as f64 / words as f64).ln().abs();
+    lengths
+        .enumerate()
+        .min_by(|a, b| distance(a.1).total_cmp(&distance(b.1)))
+        .map(|(i, _)| i)
+}
+
+fn calibrate(
+    c: &Corpus,
+    vectors: &Vectors,
+    bg: &Background,
+    rounds: &Rounds,
+    seed: u64,
+) -> Calibration {
+    let mut cal = Calibration::unusable(seed, Vec::new());
+    let pops = populations(c, vectors, bg, rounds);
+    let fitted: Vec<(&Population, Fusion)> = pops
+        .iter()
+        .filter(|p| p.impostor.len() >= MIN_IMPOSTOR)
+        .map(|p| (p, Fusion::fit(&p.genuine, &p.impostor)))
+        .collect();
+    let logits = |f: &Fusion, xs: &[Raw]| xs.iter().map(|r| f.logit(r)).collect::<Vec<f64>>();
+
+    for p in &pops {
+        let source = nearest(fitted.iter().map(|(p, _)| p.words), p.words).map(|i| fitted[i]);
+        let devs: Vec<f64> = p.genuine.iter().map(|r| r.deviation).collect();
+        cal.by_length.push(LengthFit {
+            words: p.words,
+            fitted_at: source.map_or(0, |(from, _)| from.words),
+            fusion: source.map_or_else(Fusion::default, |(_, f)| f),
+            pass: source.map_or(0.0, |(_, f)| quantile(&logits(&f, &p.genuine), 0.25)),
+            far5: source.map_or(0.0, |(from, f)| quantile(&logits(&f, &from.impostor), 0.95)),
+            deviation_mean: devs.iter().sum::<f64>() / devs.len() as f64,
+            deviation_p90: quantile(&devs, 0.90),
+            scalar: p.scalar.clone(),
+        });
     }
 
-    if usable {
-        let g: Vec<f64> = genuine_raw.iter().map(|r| cal.posterior(r)).collect();
-        let im: Vec<f64> = impostor_raw.iter().map(|r| cal.posterior(r)).collect();
-        cal.auc = auc(&g, &im);
-        cal.eer = eer(&g, &im);
-        cal.score_at_far5 = score_at_far(&g, &im, 0.05);
-        cal.score_at_far1 = score_at_far(&g, &im, 0.01);
+    let Some((middle, source)) = nearest(pops.iter().map(|p| p.words), SUMMARY_WORDS)
+        .map(|i| &pops[i])
+        .and_then(|p| Some((p, nearest(fitted.iter().map(|(f, _)| f.words), p.words)?)))
+    else {
+        cal.notes.push(format!(
+            "too little text to calibrate: a score needs {MIN_GENUINE} passages of one length \
+             by the author and {MIN_IMPOSTOR} by other people (D11)"
+        ));
+        return cal;
+    };
+    let (from, fusion) = fitted[source];
+    let chance = |xs: &[Raw]| xs.iter().map(|r| sigmoid(fusion.logit(r))).collect::<Vec<f64>>();
+    let (g, im) = (chance(&middle.genuine), chance(&from.impostor));
+    cal.usable = true;
+    cal.n_genuine = g.len();
+    cal.n_impostor = im.len();
+    cal.auc = auc(&g, &im);
+    cal.eer = eer(&g, &im);
+    cal.recommended_threshold = cal.pass_mark(SUMMARY_WORDS as u64).unwrap_or(0);
+    cal.score_at_far5 = cal.far5(SUMMARY_WORDS as u64).unwrap_or(0);
+    cal.score_at_far1 = (quantile(&im, 0.99) * 100.0).round() as u8;
+    let m = g.iter().sum::<f64>() / g.len() as f64;
+    cal.genuine_sd = (g.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (g.len() - 1) as f64).sqrt();
+    cal.genuine_deviation_p90 = cal.at(SUMMARY_WORDS as u64, |f| f.deviation_p90).unwrap_or(0.0);
 
-        let mut sorted = g.clone();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        // D10: the score the author's own weaker documents reach.
-        cal.recommended_threshold = (percentile(&sorted, 0.25) * 100.0)
-            .round()
-            .clamp(0.0, 100.0) as u8;
-        let m = g.iter().sum::<f64>() / g.len().max(1) as f64;
-        cal.genuine_sd =
-            (g.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (g.len().max(2) - 1) as f64).sqrt();
-        cal.genuine_scores = g;
-
-        let mut devs: Vec<f64> = genuine_raw.iter().map(|r| r.deviation).collect();
-        devs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        cal.genuine_deviation_mean = devs.iter().sum::<f64>() / devs.len().max(1) as f64;
-        cal.genuine_deviation_p90 = percentile(&devs, 0.90);
-
-        if cal.auc >= 0.999 {
-            cal.notes.push(
-                "the author's writing separates perfectly from the background: the pass mark \
-                 is reliable but the score has little room to discriminate degree of match"
-                    .into(),
-            );
-        }
-        if cal.auc < 0.8 {
-            cal.notes.push(format!(
-                "calibration is weak (AUC {:.2}): this profile does not separate its own \
-                 writing from other people's reliably, so treat scores as indicative",
-                cal.auc
-            ));
-        }
+    if cal.auc >= 0.999 {
+        cal.notes.push(
+            "the author's writing separates perfectly from the background: the pass mark \
+             is reliable but the score has little room to discriminate degree of match"
+                .into(),
+        );
+    }
+    if cal.auc < 0.8 {
+        cal.notes.push(format!(
+            "calibration is weak (AUC {:.2}): this profile does not separate its own \
+             writing from other people's reliably, so treat scores as indicative",
+            cal.auc
+        ));
     }
     cal
 }
@@ -714,7 +649,7 @@ pub fn save(store: &ProfileStore, set: &CalibrationSet) -> Result<()> {
 pub fn fingerprint(store: &ProfileStore, bg: &Background) -> Result<String> {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(b"voice-model-inputs-v2");
+    h.update(b"voice-model-inputs-v3");
     let mut profile: serde_json::Value = serde_json::from_slice(&crate::error::io(
         std::fs::read(store.profile_path()),
         &store.profile_path(),
@@ -732,6 +667,7 @@ pub fn fingerprint(store: &ProfileStore, bg: &Background) -> Result<String> {
         include_short: true,
         ..Default::default()
     })? {
+        h.update(store.manifest.meta(&format!("group:{}", d.sha))?.unwrap_or_default());
         h.update(serde_json::to_vec(&(
             d.sha,
             d.tags,
@@ -743,9 +679,11 @@ pub fn fingerprint(store: &ProfileStore, bg: &Background) -> Result<String> {
         ))?);
     }
     h.update(serde_json::to_vec(&bg.stats)?);
-    for i in 0..bg.impostors.rows() {
-        for x in bg.impostors.row(i).unwrap() {
-            h.update(x.to_le_bytes());
+    h.update(serde_json::to_vec(&bg.windows.meta)?);
+    for m in [&bg.impostors, &bg.windows.vectors] {
+        for row in (0..m.rows()).filter_map(|i| m.row(i)) {
+            let bytes: Vec<u8> = row.iter().flat_map(|x| x.to_le_bytes()).collect();
+            h.update(bytes);
         }
     }
     Ok(format!("{:x}", h.finalize()))
@@ -803,97 +741,74 @@ mod tests {
     }
 
     #[test]
-    fn logistic_recovers_a_separable_boundary() {
-        // Class 1 sits at low deviation, class 0 at high; the fit should learn a
-        // negative weight on deviation.
-        let mut x = Vec::new();
-        let mut y = Vec::new();
-        for i in 0..40 {
-            let t = i as f64 / 40.0;
-            x.push([0.1 * t, 0.2 + 0.3 * t, 0.9 - 0.1 * t]);
-            y.push(1.0);
-            x.push([0.9 - 0.1 * t, 2.5 + 0.5 * t, 0.1 + 0.1 * t]);
-            y.push(0.0);
-        }
-        let (w, b) = fit_logistic(&x, &y, 1e-3);
-        assert!(w.iter().all(|v| v.is_finite()) && b.is_finite());
-        let p_close = 1.0 / (1.0 + (-(b + w[0] * 0.05 + w[1] * 0.3 + w[2] * 0.85)).exp());
-        let p_far = 1.0 / (1.0 + (-(b + w[0] * 0.85 + w[1] * 2.8 + w[2] * 0.15)).exp());
-        assert!(p_close > 0.7, "genuine posterior {p_close}");
-        assert!(p_far < 0.3, "impostor posterior {p_far}");
-    }
-
-    #[test]
-    fn logistic_is_stable_on_degenerate_input() {
-        let (w, b) = fit_logistic(&[], &[], 1e-3);
-        assert_eq!(w, [0.0; 3]);
-        assert_eq!(b, 0.0);
-        // All one class: must not diverge to infinity.
-        let x = vec![[0.1, 0.2, 0.9]; 20];
-        let y = vec![1.0; 20];
-        let (w, b) = fit_logistic(&x, &y, 1e-3);
-        assert!(w.iter().all(|v| v.is_finite()) && b.is_finite());
-    }
-
-    #[test]
     fn eer_is_zero_when_perfectly_separated() {
         assert!(eer(&[0.9, 0.95], &[0.05, 0.1]) < 1e-6);
     }
 }
 
-/// Recalibrates from what is currently archived, and stores the result.
-///
-/// §13.4: this runs on every ingest rather than as an occasional batch step,
-/// which is only affordable because `LeaveOneOut` makes an N-document
-/// recalibration O(N x features) instead of O(N^2 x features).
+/// Recalibrates from what is currently archived, and stores the result. Runs on
+/// every ingest (§13.4).
 pub fn recalibrate(
     store: &ProfileStore,
     filter: &crate::store::manifest::Filter,
     background: &Background,
     seed: u64,
 ) -> Result<CalibrationSet> {
-    let docs = store.manifest.list(filter)?;
     let vectors = Vectors::load(
         &store.vectors_path(),
         features::schema_version(),
         features::N_FEATURES,
     )?;
-    let main = calibrate(&CalibrationInput {
-        docs: &docs,
-        vectors: &vectors,
-        background,
-        seed,
-    });
+    let mut docs = store.manifest.list(filter)?;
+    docs.retain(|d| d.row >= 0 && vectors.row(d.row as usize).is_some());
 
-    // Per-register calibration, where a register has its own genuine population
-    // to fit against.
-    let mut registers = std::collections::BTreeMap::new();
-    let mut tags: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for d in &docs {
-        for t in &d.tags {
-            tags.insert(t.clone());
+    let tags: std::collections::BTreeSet<&String> = docs.iter().flat_map(|d| &d.tags).collect();
+    let mut sets: Vec<(Option<&String>, Vec<DocRecord>)> = vec![(None, docs.clone())];
+    for tag in tags {
+        let subset: Vec<DocRecord> = docs.iter().filter(|d| d.tags.contains(tag)).cloned().collect();
+        if subset.len() >= crate::profile::REGISTER_MIN_DOCS {
+            sets.push((Some(tag), subset));
         }
     }
-    for tag in tags {
-        let subset: Vec<_> = docs
-            .iter()
-            .filter(|d| d.tags.iter().any(|t| *t == tag))
-            .cloned()
-            .collect();
-        if subset.len() < 8 {
-            continue;
-        }
-        let c = calibrate(&CalibrationInput {
-            docs: &subset,
-            vectors: &vectors,
-            background,
-            seed: seed ^ crate::tagger::hash::Fnv::new().text(&tag).get(),
+
+    // Shared by every calibration here and by scoring under the same seed, so
+    // that a draft meets the draws its pass mark was set with.
+    let rounds = Rounds::new(background, seed);
+    let tagger = crate::tagger::embedded();
+    let mut main = None;
+    let mut registers = std::collections::BTreeMap::new();
+    for (tag, docs) in sets {
+        let words: u64 = docs.iter().map(|d| d.words).sum();
+        let (min_docs, min_words) = if tag.is_some() { REGISTER_FLOOR } else { FLOOR };
+        let too_small = (docs.len() < min_docs || words < min_words).then(|| {
+            format!(
+                "{} documents and {words} words; a score needs at least {min_docs} documents \
+                 and {min_words} words (D11)",
+                docs.len()
+            )
         });
-        registers.insert(tag, c);
+        let mut works = Vec::new();
+        for d in &docs {
+            let group = store.manifest.meta(&format!("group:{}", d.sha))?;
+            works.push(group.filter(|g| !g.trim().is_empty()).unwrap_or(d.sha.clone()));
+        }
+        let own = windows::cut(store, &docs, &vectors, &tagger)?;
+        let corpus = Corpus { docs, works, own };
+        let mut cal = calibrate(&corpus, &vectors, background, &rounds, seed);
+        if let Some(note) = too_small {
+            cal.usable = false;
+            cal.notes = vec![note];
+        }
+        match tag {
+            Some(t) => {
+                registers.insert(t.clone(), cal);
+            }
+            None => main = Some(cal),
+        }
     }
 
     let set = CalibrationSet {
-        main,
+        main: main.unwrap_or_else(|| Calibration::unusable(seed, Vec::new())),
         registers,
         input_fingerprint: fingerprint(store, background)?,
     };

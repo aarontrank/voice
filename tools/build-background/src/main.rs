@@ -70,6 +70,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let tagger = tagger::embedded();
     let started = std::time::Instant::now();
+    let windows = background::windows_from_texts(&texts, &tagger);
     let built = background::vectors_from_texts(texts, &tagger);
     let (vectors, words, skipped) = (built.vectors, built.words, built.skipped);
     println!(
@@ -105,6 +106,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     // The same matrix serves as the impostor pool for §8.3 in M4.
     let ip = out.join("background_impostors.bin");
     vectors.save(&ip).map_err(|e| e.to_string())?;
+
+    let wp = out.join("background_windows.bin");
+    windows.vectors.save(&wp).map_err(|e| e.to_string())?;
+    let mp = out.join("background_windows.json");
+    std::fs::write(&mp, serde_json::to_string(&windows.meta)?)?;
+    for length in voice_analyzer_core::calibrate::windows::LENGTHS {
+        let of_length = windows.meta.iter().filter(|m| m.length as usize == length);
+        println!("{} passages of {length} words", of_length.count());
+    }
 
     // The phrase table for §6.8 keyness. Pruned to phrases seen at least 3
     // times and capped at 60k by frequency: a phrase absent from the table is

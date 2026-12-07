@@ -4,10 +4,9 @@
 #![cfg(all(feature = "embedded-model", feature = "embedded-background"))]
 
 use std::path::PathBuf;
-use voice_analyzer_core::calibrate::{self, CalibrationInput};
+use voice_analyzer_core::calibrate;
 use voice_analyzer_core::store::manifest::Filter;
-use voice_analyzer_core::store::vectors::Vectors;
-use voice_analyzer_core::{background, features, ingest, normalize, profile, score, store, tagger};
+use voice_analyzer_core::{background, ingest, normalize, profile, score, store, tagger};
 
 struct Temp(PathBuf);
 impl Drop for Temp {
@@ -36,7 +35,7 @@ fn fixture(label: &str) -> (Temp, profile::Profile, calibrate::Calibration) {
     let corpus = dir.join("corpus");
     std::fs::create_dir_all(&corpus).unwrap();
     for i in 0..14 {
-        let body: String = (0..4)
+        let body: String = (0..14)
             .map(|k| format!("Entry {i}.{k}. {VOICE}\n\n"))
             .collect();
         std::fs::write(corpus.join(format!("d{i:03}.md")), body).unwrap();
@@ -56,19 +55,10 @@ fn fixture(label: &str) -> (Temp, profile::Profile, calibrate::Calibration) {
     .unwrap();
     let p = profile::rebuild(&ps, &Filter::default()).unwrap();
     let bg = background::Background::bootstrap().unwrap();
-    let docs = ps.manifest.list(&Filter::default()).unwrap();
-    let vectors = Vectors::load(
-        &ps.vectors_path(),
-        features::schema_version(),
-        features::N_FEATURES,
-    )
-    .unwrap();
-    let cal = calibrate::calibrate(&CalibrationInput {
-        docs: &docs,
-        vectors: &vectors,
-        background: &bg,
-        seed: calibrate::DEFAULT_SEED,
-    });
+    let cal = calibrate::recalibrate(&ps, &Filter::default(), &bg, calibrate::DEFAULT_SEED)
+        .unwrap()
+        .main;
+    assert!(cal.usable, "{:?}", cal.notes);
     (t, p, cal)
 }
 
@@ -154,19 +144,28 @@ fn the_heat_map_finds_an_off_voice_passage() {
     // The capability §9 is built around: one bad paragraph inside good writing
     // has to be locatable, because that is what a reviser needs to know.
     let (_t, p, cal) = fixture("heat");
-    let mixed = format!("{VOICE}\n\n{VOICE}\n\n{FOREIGN}\n\n{VOICE}\n\n{VOICE}");
-    let r = run(&mixed, &p, &cal, false);
-    assert!(
-        r.chunks.len() >= 3,
-        "expected several passages, got {}",
-        r.chunks.len()
-    );
-    let worst = r.chunks.iter().map(|c| c.score).min().unwrap();
-    let best = r.chunks.iter().map(|c| c.score).max().unwrap();
-    assert!(
-        best as i32 - worst as i32 > 30,
-        "heat map failed to separate the foreign passage: {worst}..{best}"
-    );
+    let own_words = VOICE.split_whitespace().filter(|w| *w != "—").count() as u64;
+    for copies in [1, 2] {
+        let foreign = format!("{FOREIGN}\n\n").repeat(copies);
+        let mixed = format!("{VOICE}\n\n{VOICE}\n\n{foreign}{VOICE}\n\n{VOICE}");
+        let r = run(&mixed, &p, &cal, false);
+        assert!(r.chunks.len() >= 3, "got {} passages", r.chunks.len());
+        let worst = r.chunks.iter().min_by_key(|c| c.score).unwrap();
+        let best = r.chunks.iter().map(|c| c.score).max().unwrap();
+        assert!(
+            worst.start_word < own_words * 5 / 2 && worst.end_word > own_words * 2,
+            "pointed at words {}-{}",
+            worst.start_word,
+            worst.end_word
+        );
+        assert!(worst.score < cal.pass_mark(worst.words).unwrap());
+        // One copy is half a passage, so its score is a blend.
+        assert!(
+            copies == 1 || best - worst.score > 30,
+            "heat map failed to separate the foreign passage: {}..{best}",
+            worst.score
+        );
+    }
 }
 
 #[test]
@@ -274,8 +273,8 @@ fn fixture_foreign(label: &str) -> (Temp, profile::Profile, calibrate::Calibrati
     let corpus = dir.join("corpus");
     std::fs::create_dir_all(&corpus).unwrap();
     for i in 0..14 {
-        let body: String = (0..4)
-            .map(|k| format!("Section {i}.{k}. {FOREIGN}\n\n"))
+        let body: String = (0..14)
+            .map(|k| format!("Section {i}.{k}. {FOREIGN} {FOREIGN}\n\n"))
             .collect();
         std::fs::write(corpus.join(format!("d{i:03}.md")), body).unwrap();
     }
@@ -294,19 +293,10 @@ fn fixture_foreign(label: &str) -> (Temp, profile::Profile, calibrate::Calibrati
     .unwrap();
     let p = profile::rebuild(&ps, &Filter::default()).unwrap();
     let bg = background::Background::bootstrap().unwrap();
-    let docs = ps.manifest.list(&Filter::default()).unwrap();
-    let vectors = Vectors::load(
-        &ps.vectors_path(),
-        features::schema_version(),
-        features::N_FEATURES,
-    )
-    .unwrap();
-    let cal = calibrate::calibrate(&CalibrationInput {
-        docs: &docs,
-        vectors: &vectors,
-        background: &bg,
-        seed: calibrate::DEFAULT_SEED,
-    });
+    let cal = calibrate::recalibrate(&ps, &Filter::default(), &bg, calibrate::DEFAULT_SEED)
+        .unwrap()
+        .main;
+    assert!(cal.usable, "{:?}", cal.notes);
     (t, p, cal)
 }
 
