@@ -95,3 +95,44 @@ pub const LATINATE_SUFFIXES: &[&str] = &[
 pub const BE_FORMS: &[&str] = &[
     "be", "am", "is", "are", "was", "were", "been", "being", "get", "got", "gets", "getting",
 ];
+
+/// Words that open a subordinate clause. Those that are as often prepositions
+/// ("after", "as", "before", "since") are left out.
+pub const SUBORDINATORS: &[&str] = &[
+    "although", "because", "if", "lest", "that", "though", "unless", "whereas", "whether", "while",
+];
+
+pub const NUMBER_WORDS: &[&str] = &[
+    "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+    "twelve", "twenty", "thirty", "forty", "fifty", "hundred", "thousand",
+];
+
+/// "Last year, sales and profits fell" is an adverbial, not a series.
+pub const TIME_NOUNS: &[&str] = &[
+    "yesterday", "today", "tomorrow", "tonight", "morning", "afternoon", "evening", "night", "day",
+    "week", "month", "year", "time", "spring", "summer", "autumn", "fall", "winter",
+];
+
+pub const FIRST_SINGULAR: &[&str] = &["i", "me", "my", "mine", "myself"];
+pub const FIRST_PLURAL: &[&str] = &["we", "us", "our", "ours", "ourselves"];
+pub const SECOND_PERSON: &[&str] = &["you", "your", "yours", "yourself", "yourselves"];
+pub const THIRD_PERSON: &[&str] = &[
+    "he", "him", "his", "she", "her", "hers", "they", "them", "their", "theirs", "it", "its",
+];
+
+/// Every list that is not itself a block of named columns, for `schema_version`.
+pub(super) const LEXICONS: &[&[&str]] = &[
+    HEDGES,
+    BOOSTERS,
+    TRANSITIONS,
+    DISCOURSE_OPENERS,
+    LATINATE_SUFFIXES,
+    BE_FORMS,
+    SUBORDINATORS,
+    NUMBER_WORDS,
+    TIME_NOUNS,
+    FIRST_SINGULAR,
+    FIRST_PLURAL,
+    SECOND_PERSON,
+    THIRD_PERSON,
+];

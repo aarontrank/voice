@@ -102,7 +102,7 @@ pub fn chargrams(doc: &Doc, out: &mut [f32]) {
     // and it normalizes spacing so that formatting does not leak into the grams.
     let mut flat = String::new();
     for sent in &doc.sentences {
-        for t in &sent.tokens {
+        for t in sent.tokens.iter().filter(|t| !crate::segment::is_placeholder(t)) {
             flat.push_str(&t.to_lowercase());
             flat.push(' ');
         }

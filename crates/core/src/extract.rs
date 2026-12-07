@@ -58,76 +58,215 @@ pub fn text_of(path: &Path, bytes: &[u8]) -> Result<String> {
 
 /// A deliberately small HTML-to-text pass.
 ///
-/// Not a parser: a saved article only needs script and style removed, block
-/// elements turned into breaks, tags dropped and entities decoded. Pulling in a
-/// full HTML parser to do that would cost more than it returns, and the output
-/// goes through §5's normalizer afterwards anyway.
+/// Not a parser: a saved article only needs its furniture removed, its blocks
+/// turned into the markdown the normalizer already understands, and entities
+/// decoded. Pulling in a full HTML parser to do that would cost more than it
+/// returns.
 pub fn html_to_text(src: &str) -> String {
-    let lower = src.to_lowercase();
-    let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len() / 2);
+    // ASCII-only, so offsets into it are offsets into `src`.
+    let lower = src.to_ascii_lowercase();
+    let mut w = HtmlWriter::default();
     let mut i = 0usize;
 
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            // Copy through, respecting char boundaries.
-            let ch_len = utf8_len(bytes[i]);
-            out.push_str(&src[i..(i + ch_len).min(src.len())]);
-            i += ch_len;
-            continue;
-        }
-
-        // Script and style bodies are markup, not prose.
-        let mut skipped = false;
-        for tag in ["script", "style"] {
-            if lower[i..].starts_with(&format!("<{tag}")) {
-                let close = format!("</{tag}>");
-                i = match lower[i..].find(&close) {
-                    Some(off) => i + off + close.len(),
-                    None => bytes.len(),
-                };
-                skipped = true;
-                break;
-            }
-        }
-        if skipped {
-            continue;
-        }
-
-        let Some(close) = lower[i..].find('>') else {
+    while i < src.len() {
+        let Some(open) = src[i..].find('<') else {
+            w.text(&src[i..]);
             break;
+        };
+        w.text(&src[i..i + open]);
+        i += open;
+
+        if lower[i..].starts_with("<!--") {
+            i += lower[i..].find("-->").map_or(4, |end| end + 3);
+            continue;
+        }
+        let is_tag = lower[i + 1..].starts_with(|c: char| c.is_ascii_alphabetic() || "/!?".contains(c));
+        let Some(close) = lower[i..].find('>').filter(|_| is_tag) else {
+            w.text("<");
+            i += 1;
+            continue;
         };
         let tag = &lower[i + 1..i + close];
         let closing = tag.starts_with('/');
-        let name: String = tag
-            .trim_start_matches('/')
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric())
-            .collect();
+        let name = tag.trim_start_matches('/');
+        let name = &name[..name
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(name.len())];
+        i += close + 1;
 
-        if matches!(
-            name.as_str(),
-            "p" | "div" | "br" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-                | "blockquote" | "section" | "article" | "header" | "footer"
-        ) {
-            out.push('\n');
-            // Block containers get a blank line so the segmenter sees paragraphs.
-            if !closing && matches!(name.as_str(), "p" | "div" | "blockquote") {
-                out.push('\n');
+        if !closing && matches!(name, "script" | "style" | "title" | "nav" | "footer" | "table") {
+            let end = lower[i..].find(&format!("</{name}")).map(|e| i + e);
+            // Header cells mark a table of data. Without them, or around another
+            // table, it is page layout.
+            let drop = name != "table"
+                || end.is_some_and(|e| {
+                    let body = &lower[i..e];
+                    (body.contains("<th>") || body.contains("<th ")) && !body.contains("<table")
+                });
+            match end {
+                Some(e) if drop => i = e,
+                None if matches!(name, "script" | "style") => break,
+                _ => {}
             }
         }
-        i += close + 1;
+        if name == "pre" && !closing {
+            let body = &lower[i..lower[i..].find("</pre").map_or(lower.len(), |e| i + e)];
+            // A page that is mostly one <pre> is a plain-text letter or archive.
+            w.prose_pre = body.len() * 2 > lower.len() && !body.contains("<code");
+        }
+        w.tag(name, closing);
     }
-    decode_entities(&out)
+    w.finish()
 }
 
-#[inline]
-fn utf8_len(b: u8) -> usize {
-    match b {
-        0x00..=0x7F => 1,
-        0xC0..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        _ => 4,
+#[derive(Default)]
+struct HtmlWriter {
+    out: String,
+    /// Newlines owed before the next text, and the marker that opens its line.
+    breaks: usize,
+    marker: String,
+    space: bool,
+    quotes: usize,
+    lists: usize,
+    heading: bool,
+    /// Length of `out` just after an inline code span's opening backtick.
+    code: Option<usize>,
+    pre: bool,
+    prose_pre: bool,
+}
+
+impl HtmlWriter {
+    fn flush(&mut self) {
+        if !self.out.is_empty() || self.quotes > 0 {
+            for _ in 0..self.breaks {
+                self.out.push('\n');
+                if self.quotes > 0 {
+                    self.out.push_str("> ");
+                }
+            }
+        }
+        if self.space && self.breaks == 0 && !self.out.is_empty() {
+            self.out.push(' ');
+        }
+        self.out.push_str(&std::mem::take(&mut self.marker));
+        self.breaks = 0;
+        self.space = false;
+    }
+
+    fn text(&mut self, raw: &str) {
+        for c in decode_entities(raw).chars() {
+            if self.pre && c == '\n' {
+                self.breaks += 1;
+            } else if c.is_whitespace() {
+                self.space = true;
+            } else if c != '`' || !((self.pre && !self.prose_pre) || self.code.is_some()) {
+                self.flush();
+                self.out.push(c);
+            }
+        }
+    }
+
+    fn block(&mut self, newlines: usize) {
+        self.end_code();
+        self.breaks = self.breaks.max(newlines);
+    }
+
+    fn end_code(&mut self) {
+        match self.code.take() {
+            Some(start) if start == self.out.len() => {
+                self.out.pop();
+            }
+            Some(_) => self.out.push('`'),
+            None => {}
+        }
+    }
+
+    fn end_pre(&mut self) {
+        if !self.prose_pre {
+            self.breaks = 1;
+            self.flush();
+            self.out.push_str("```");
+        }
+        self.pre = false;
+        self.breaks = 2;
+    }
+
+    fn tag(&mut self, name: &str, closing: bool) {
+        if self.pre {
+            match (name, closing) {
+                ("pre", true) => self.end_pre(),
+                ("br", _) | ("div" | "p" | "li" | "tr", true) => self.breaks += 1,
+                _ => {}
+            }
+            return;
+        }
+        match name {
+            "code" | "kbd" | "samp" if closing => self.end_code(),
+            "code" | "kbd" | "samp" => {
+                if self.code.is_none() {
+                    self.flush();
+                    self.out.push('`');
+                    self.code = Some(self.out.len());
+                }
+            }
+            "br" if self.heading => self.space = true,
+            "br" => {
+                self.end_code();
+                self.breaks += 1;
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                self.block(2);
+                self.heading = !closing;
+                self.marker = if closing { "" } else { "# " }.into();
+            }
+            "ul" | "ol" => {
+                self.block(if self.lists > 0 { 1 } else { 2 });
+                self.heading = false;
+                self.marker.clear();
+                self.lists = if closing { self.lists.saturating_sub(1) } else { self.lists + 1 };
+            }
+            "li" => {
+                self.block(1);
+                self.marker = if closing { "" } else { "- " }.into();
+            }
+            "blockquote" => {
+                self.block(2);
+                if closing {
+                    // Blank lines after a quote must not carry its marker.
+                    self.quotes = self.quotes.saturating_sub(1);
+                } else {
+                    self.quotes += 1;
+                }
+            }
+            "pre" if !closing => {
+                self.block(2);
+                if !self.prose_pre {
+                    self.marker.clear();
+                    self.flush();
+                    self.out.push_str("```");
+                    self.breaks = 1;
+                }
+                self.pre = true;
+            }
+            // Word processors wrap each item's text in a paragraph.
+            "p" | "div" if self.lists > 0 => self.block(1),
+            "p" | "div" | "section" | "article" | "header" | "footer" | "nav" | "main" | "aside"
+            | "figure" | "figcaption" | "hr" | "dl" | "dt" | "dd" | "table" | "tr" | "td" | "th"
+            | "body" | "title" => {
+                self.block(2);
+                self.heading = false;
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(mut self) -> String {
+        self.end_code();
+        if self.pre {
+            self.end_pre();
+        }
+        self.out.push('\n');
+        self.out
     }
 }
 
@@ -137,7 +276,7 @@ fn decode_entities(s: &str) -> String {
     let mut i = 0;
     while i < chars.len() {
         if chars[i] == '&' {
-            if let Some(semi) = chars[i..].iter().position(|c| *c == ';').filter(|p| *p <= 10) {
+            if let Some(semi) = chars[i..].iter().take(11).position(|c| *c == ';') {
                 let entity: String = chars[i + 1..i + semi].iter().collect();
                 let replacement = match entity.as_str() {
                     "amp" => Some("&".to_string()),
@@ -154,7 +293,11 @@ fn decode_entities(s: &str) -> String {
                     "ldquo" => Some("\u{201C}".to_string()),
                     "rdquo" => Some("\u{201D}".to_string()),
                     e => e.strip_prefix('#').and_then(|n| {
-                        n.parse::<u32>().ok().and_then(char::from_u32).map(String::from)
+                        let code = match n.strip_prefix(['x', 'X']) {
+                            Some(hex) => u32::from_str_radix(hex, 16),
+                            None => n.parse(),
+                        };
+                        code.ok().and_then(char::from_u32).map(String::from)
                     }),
                 };
                 if let Some(r) = replacement {
