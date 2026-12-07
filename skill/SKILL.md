@@ -5,142 +5,122 @@ description: Measure writing against a specific person's voice, and revise until
 
 # voice_analyzer
 
-A local CLI that learns a writing voice from a corpus and scores new writing 0–100
-against it, with a ranked list of what to change. Everything runs on this machine;
-the tool makes no network requests.
+A local command that learns a writing voice from a corpus and scores new writing 0–100
+against it, with a list of what to change. It answers one question: does this match *this
+person's* writing? It does not detect AI text, prove who wrote something, or judge quality.
 
-## When to use this
+## Match a voice
 
-- Drafting or editing something that has to sound like a specific person.
-- Checking whether a draft already sounds like them.
-- Building or extending the corpus a profile learns from.
+To check a piece without changing it, skip steps 2 and 4.
 
-Do **not** use it as an AI-text detector or to judge writing quality. It answers one
-question: does this match *this person's* writing.
-
-## First, check what exists
+**1. Choose the profile and the register.**
 
 ```bash
-voice_analyzer --list                  # profiles, document counts, word counts
-voice_analyzer -p NAME --stats         # the profile's own habits and calibration
-```
-
-`--stats` is worth reading before drafting. The `VOICE PROFILE` section is a
-description of how the person writes — sentence length and its spread, punctuation
-rates, hedging versus assertion, pronoun use. Prime yourself on it.
-
-If `--list` is empty, or the profile you need does not exist, you need a corpus first.
-
-## Building a corpus
-
-```bash
-voice_analyzer -p NAME -i ~/writing --recursive --tag essay
-voice_analyzer -p NAME -i ~/mail/sent --recursive --tag email
+voice_analyzer --list
 voice_analyzer -p NAME --stats
 ```
 
-- **Tag by register.** People write differently in email than in essays. Tags let
-  those be scored separately, and prevent the false negative where a Slack message is
-  judged against long-form prose.
-- **Re-ingesting is safe.** Documents are content-addressed; the same file twice is a
-  no-op.
-- **Watch the adequacy line.** Below 10 documents / 15,000 words no score is possible
-  at all — the tool will say so and emit diagnostics only. Below 20 documents /
-  50,000 words scores carry `confidence: low`.
-- **Honor corpus authorization.** An explicit request to train on identified public-domain
-  works authorizes their ingestion; do not ask for the same authorization again.
+If it is not clear which profile is the person's, ask. If `REGISTERS` lists one like the piece
+(email, essay) and it is `ready`, use it as `TAG` below and read `--stats --tag TAG` too.
+Otherwise leave out `--tag TAG`.
 
-
-For book corpora or metadata updates, prefer `--batch training.json`; it rebuilds once
-and unchanged batches are computational no-ops. Each chapter stays a document; assign
-all chapters/related editions of a work the same `group`. Preserve fictional dialogue
-with per-document `strip_quotes: false`. Read [reference.md](reference.md#batch-corpus-updates)
-for the manifest schema and interrupted-batch recovery.
-
-Set `--default-register fiction` for literary profiles. Analysis uses explicit `--tag`,
-then explicit `--auto-register`, then the profile default (`whole` if unset). Automatic
-nearest-register selection is opt-in. `--against` compares uncapped scores under the same
-register, and reports no score for missing/uncalibrated rival registers.
-
-Use `--evaluate-groups --tag fiction --against AUTHOR1,AUTHOR2` to check independent
-books and similar authors. It evaluates a fixed distance baseline, not calibrated
-probabilities. A single-book author is skipped as a test target. Treat bootstrap-based
-literary scores as provisional; a high training score or stable reseed is not validation.
-Phrases marked `content_marker` are name/content clues, not style instructions.
-Stale calibration errors require `--rebuild`; never bypass them by deleting the fingerprint.
-
-## Matching a voice
-
-This is the loop. Follow it in order.
+**2. Read before you draft.** In `--stats`, read how the person writes: `VOICE PROFILE`,
+`SIGNATURE PHRASES`, `NEVER USED`. Then read their own passages on the subject:
 
 ```bash
-# 1. Prime: read the profile's habits and its most relevant existing passages.
-voice_analyzer -p NAME --stats
-
-# 2. Draft, then score.
-voice_analyzer -p NAME -a draft.md --json
-
-# 3. exit 2 means the pass mark was not reached. Revise and repeat.
-# 4. exit 0 means it was. Then, and only then:
-voice_analyzer -p NAME -a draft.md --verify --json
+voice_analyzer -p NAME --tag TAG --exemplars notes.md    # a file with your notes, request or draft
 ```
 
-Exit codes: `0` pass, `2` below the pass mark, `3` profile too small to score,
-`4` stored data predates a change to the tool (run `--rebuild`).
+Take the voice from them, never the sentences or the facts. Add no events or facts the person did
+not give you. If you are short of them, ask, or write less.
 
-### Reading the JSON
+**3. Draft, then score.** The JSON is long, so save it and read the fields you need.
 
-Act on these fields, in this order:
+```bash
+voice_analyzer -p NAME --tag TAG -a draft.md --json > result.json; echo "exit $?"
+```
 
-1. **`next_actions`** — three to five instructions, already ranked and limited to one
-   per feature family. Start here. If you do nothing else, do these.
-2. **`passages`** — per-passage scores. Find the lowest one and rewrite that
-   paragraph; a single off-voice passage drags the whole document.
-3. **`top_deviations`** — every feature that differs, each with a `fix` written as an
-   instruction, plus `yours`, `author_mean`, `author_range` and `z` (deviation in the
-   author's own standard deviations). Work these in order of `|z|`.
-4. **`loop_advice`** — says whether to keep going or stop.
-5. **`style_score`**, **`score`**, **`copy_penalty`**, **`confidence`** — distinguish
-   uncapped style from copying penalties. `passage_mean_ci95` is an interval for the
-   mean of overlapping passage scores, not uncertainty about the whole document.
-   The legacy `ci95` is null. Optimize concrete deviations rather than a number.
+| Exit | Meaning | Do |
+|---|---|---|
+| 0 | Passed | Step 5 |
+| 2 | Below the pass mark | Step 4. But if the person wrote the piece and it is 20 or more points under, do [Is it the profile?](#is-it-the-profile) first |
+| 3 | No score is possible | Tell the person why (`no_score_reason`). Never give a number, not even a guess. `top_deviations` is still usable |
+| 4 | Stored data is out of date | Run what the message says. `--rebuild` is safe: it recomputes from the archive |
+| 1 | Usage or file error | Read the message |
 
-### Rules
+**The pass mark depends on the draft's length.** Read `pass_mark` in every result, because it
+moves when the length does. Never reuse one from another draft, and do not set `--threshold`.
 
-- **Fix rhythm before vocabulary.** Sentence-length variation is the most audible
-  dimension of voice and the one uncalibrated prose gets wrong first. A draft with
-  the right words and metronomic sentences still sounds wrong.
-- **Change one or two dimensions per pass.** Change five and they trade off
-  invisibly — the score moves and you cannot tell which edit did it.
-- **Always run `--verify` before calling a draft done**, and report the verdict.
-  It rescores uncapped style with a different random draw. `holds` means sampling stability;
-  `overfit` means the draft was fitted to one sampling of the metric and the score is
-  not trustworthy. Check `threshold_holds` and copying diagnostics separately; stability is not proof of authorship.
-- **Never insert signature phrases mechanically.** Repeating an author's stock
-  phrases to move a number produces pastiche, and the overshoot penalty catches it —
-  being far *above* the author's rate is penalized exactly like being far below.
-- **Stop at the pass mark, or when `loop_advice` says to.** Chasing 100 is the
-  failure mode. When the remaining gap is inside the author's own variation, further
-  editing is fitting noise.
-- **Cap at about six iterations.** If the score is not moving, the problem is the
-  approach, not the number of passes — say so rather than grinding.
-- **Check discrimination when it matters.** `--against other-profile` says whether the
-  draft matches *this* person or merely reads like competent prose. A margin under 10
-  points means it would fit someone else nearly as well.
-- **If `generic_prose` is true, a passing score is not a success.** The draft is
-  scoring well by being unremarkable rather than characteristic. Make it more
-  distinctive.
-- **Report honestly.** If `confidence` is `low`, if the profile is below the floor,
-  or if the background corpus is still the bootstrap, say so alongside the number.
+**4. Revise.** Make one or two changes and score again. Keep going until it passes, two rounds in a row
+do not beat your best score, or you have done six. Keep the best version that still says the right
+thing. Ignore `loop_advice`, which can say to stop while the score is still far off.
 
-## Diagnostics without a score
+**If the person wrote the piece, change only what they asked you to change.** Their own sentences and
+paragraphs stay as they are, even where they score low. If the score is still under the mark, say so.
 
-If the profile is below the scoring floor the tool exits 3 and still prints the
-deviation table — those need only per-feature means. The guidance is usable; the
-0–100 is not, and the tool refuses to invent one.
+1. If `verbatim.capped` is true, deal with that first (see Copying).
+2. Rewrite the passage with the lowest score in `passages`, if one is far below the rest.
+3. Follow `next_actions`, rhythm before vocabulary. If it is empty, compare the draft with the
+   exemplars and rewrite what sounds least like them.
+4. Replace words in `phrases.unlike_author`, which the person never uses.
 
-## More
+Do not insert phrases from `missing_signatures` to raise the score: that is pastiche. A better score is
+never a reason to change what the piece says.
 
-- `reference.md` — full flag list and JSON schema.
-- `examples/ingest-corpus.md` — building a profile from scratch.
-- `examples/match-voice-loop.md` — a worked revision loop.
+**5. Verify, then stop.**
+
+```bash
+voice_analyzer -p NAME --tag TAG -a draft.md --verify --json > result.json; echo "exit $?"
+```
+
+The draft is done when `passed` is true and `verify.verdict` is `holds`. Verify a failing draft too if
+you are stopping there: for it, `holds` means it reliably fails. Do not chase 100.
+
+**6. Report** the score with its pass mark, the verdict, and every one of these that applies:
+
+- it did not pass, or the rounds ran out;
+- it passed at under 200 words: that is weak evidence, because other people's short texts often pass too;
+- `confidence` is `low`, or `generic_prose` is true (it would suit many writers);
+- `background.is_bootstrap` is true: scores are provisional;
+- every detail or opinion you added that the person did not give you.
+
+## Is it the profile?
+
+A low score can mean that the profile does not cover this kind of writing. Check that **before you tell
+anyone their writing does not sound like them**, and when your own draft stays far below its pass mark.
+
+Score two or three pieces the person really wrote, of the same kind and about the same length, that are
+not in the corpus. Ask for them if you have none. One of their own pieces in four fails anyway.
+
+- **Most fail too:** the score says nothing about this piece. Say that, leave the piece as it is, and
+  suggest adding writing of this kind to the corpus. Never try another person's profile instead.
+- **Most pass:** the low score is about this piece. Tell the person plainly that it does not match their
+  usual writing, and which habits differ. That says nothing about who wrote it.
+- **There are none to score:** say that you cannot tell which it is.
+
+## Copying
+
+A draft that shares too many 8-word runs with the corpus is capped at 60 (`verbatim.capped`).
+
+- **Editing a piece that is already in the corpus:** those are the person's own sentences, so do not
+  rewrite them. Find every archived version with `--ls-corpus` and name each one:
+  `-a draft.md --revises SHA --revises SHA`.
+- **Anything else:** rewrite the copied sentences. Never use `--revises` to get past the cap.
+
+## Build or update a corpus
+
+```bash
+voice_analyzer -p NAME -i ~/writing/essays --recursive --tag essay    # creates NAME if it is new
+voice_analyzer -p NAME --stats
+```
+
+- Add only writing the person asked you to add and wrote themselves. Never add your own drafts.
+- Tag by kind of writing. A score needs 10 documents and 15,000 words; a register needs 8
+  documents and 5,000 words. Aim for 20 and 50,000.
+- `--stats` lists near-duplicates. Suggest keeping one of each set.
+- `--forget` and `--delete` destroy archived writing: ask first. To stop using old writing without
+  losing it, use `--rebuild --since YYYY-MM-DD` (undone by `--rebuild --all-dates`). Then check
+  `--stats`: a register can drop below what a score needs.
+
+More: [building a profile](examples/ingest-corpus.md), [a worked revision](examples/match-voice-loop.md),
+[all flags, the JSON, batch files and book corpora](reference.md).
