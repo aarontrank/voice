@@ -67,10 +67,13 @@ pub fn list(store: &Store, as_json: bool) -> Result<u8, Error> {
     Ok(OK)
 }
 
-pub fn ls_corpus(ps: &ProfileStore, f: &Filter, as_json: bool) -> Result<u8, Error> {
+pub fn ls_corpus(ps: &ProfileStore, f: &Filter, tags: &[String], as_json: bool) -> Result<u8, Error> {
     let mut wide = f.clone();
     wide.include_short = true;
-    let docs = ps.manifest.list(&wide)?;
+    let mut docs = ps.manifest.list(&wide)?;
+    if !tags.is_empty() && !tags.iter().any(|t| t == "whole") {
+        docs.retain(|d| d.tags.iter().any(|t| tags.contains(t)));
+    }
 
     if as_json {
         let v: Vec<_> = docs
@@ -88,7 +91,8 @@ pub fn ls_corpus(ps: &ProfileStore, f: &Filter, as_json: bool) -> Result<u8, Err
     }
 
     if docs.is_empty() {
-        println!("profile '{}' has no archived documents", ps.name);
+        let which = if tags.is_empty() { "" } else { " with that tag" };
+        println!("profile '{}' has no archived documents{which}", ps.name);
         return Ok(OK);
     }
     println!(

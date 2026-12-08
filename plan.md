@@ -761,6 +761,8 @@ can detect (a) plateau, (b) oscillation between two deviations that trade off, (
 regression. The report emits `loop_advice` when the remaining gap is inside the author's own
 LOO variance — i.e. **"you are now as close as the author's own documents are to each
 other; stop editing."** Chasing 100 is the failure mode; the tool actively discourages it.
+*Changed since: `loop_advice` says to stop only once the pass mark is met. A draft can be that close and
+still score far below it, on function words and phrasing the deviations do not list.*
 
 `--verify` (D9) is the other half, and it is implemented: it rescores with a **fresh RNG seed
 and a different impostor draw**, then reports `verify.gap`. A match that survives resampling is real; one

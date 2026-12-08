@@ -644,7 +644,7 @@ pub fn score_document(
         dev.fix = Some(crate::advice::fix_for(dev, words));
     }
     let next_actions = crate::advice::next_actions(&d.top_deviations, words, 5);
-    let loop_advice = advice_for_loop(&d, cal, score, thr);
+    let loop_advice = advice_for_loop(&d, cal, style_score, score, thr);
     d.top_deviations.truncate(top_n);
 
     Scored {
@@ -779,58 +779,104 @@ pub fn score_and_verify(
 fn advice_for_loop(
     d: &Distances,
     cal: Option<&Calibration>,
+    style: Option<u8>,
     score: Option<u8>,
     threshold: Option<u8>,
 ) -> String {
-    let own = |value: fn(&crate::calibrate::LengthFit) -> f64| {
-        cal.filter(|c| c.usable).and_then(|c| c.at(d.words, value))
-    };
-    let (Some(own_mean), Some(own_p90)) = (own(|f| f.deviation_mean), own(|f| f.deviation_p90))
-    else {
+    let p90 = cal.filter(|c| c.usable).and_then(|c| c.at(d.words, |f| f.deviation_p90));
+    let (Some(p90), Some(s), Some(style), Some(t)) = (p90, score, style, threshold) else {
         return "No calibration yet: treat the deviations as directional only.".into();
     };
-    if let (Some(s), Some(t)) = (score, threshold) {
-        if s >= t {
-            return format!(
-                "Threshold met ({s} >= {t}). Run --verify before trusting it, then stop."
-            );
-        }
-        // Reason from the number the user is actually looking at. A deviation
-        // ratio can say "far out" about a draft sitting four points under the
-        // pass mark, which reads as nonsense next to the score.
-        let gap = t.saturating_sub(s);
-        if gap <= 5 {
-            let unit = if gap == 1 { "point" } else { "points" };
-            return format!(
-                "Within {gap} {unit} of the pass mark. One or two targeted edits from the \
-                 ranked list should close it -- change one dimension at a time so you can see \
-                 which moved the score."
-            );
-        }
-        if gap <= 20 {
-            return format!(
-                "{gap} points under the pass mark. Work the top two or three deviations, then \
-                 rescore; more than that per pass and they trade off invisibly."
-            );
-        }
+    if s >= t {
+        return format!("Threshold met ({s} >= {t}). Run --verify before trusting it, then stop.");
     }
-    if d.deviation <= own_p90 {
+    if style > s {
         return format!(
-            "The remaining gap ({:.2}) is inside the range the author's own passages of this \
-             length show against their own profile (90th percentile {:.2}). Further editing \
-             is chasing noise -- stop here.",
-            d.deviation, own_p90
+            "Copied sentences hold the score at {s}; without them it would be {style}. Rewrite \
+             them first, or pass --revises if this is a new version of an archived piece."
         );
     }
-    let ratio = d.deviation / own_mean.max(1e-9);
-    if ratio > 3.0 {
-        "Still far out. Fix the largest deviations by family before touching individual \
-         features -- rhythm and function words first."
-            .into()
-    } else {
-        "Close. Work the ranked deviations one at a time and rescore; avoid changing more \
-         than two dimensions per pass or they trade off invisibly."
-            .into()
+    let gap = t - s;
+    let points = if gap == 1 { "point" } else { "points" };
+    if d.deviation <= p90 {
+        return format!(
+            "{gap} {points} short of the pass mark, but the listed deviations are no larger than in \
+             the author's own passages, so working through them will not close the gap. Bring \
+             function words, phrasing and sentence patterns closer to the author's passages \
+             (--exemplars), or check that the register fits (--tag)."
+        );
+    }
+    match gap {
+        0..=5 => format!(
+            "Within {gap} {points} of the pass mark. One or two targeted edits from the ranked list \
+             should close it -- change one dimension at a time so you can see which moved the score."
+        ),
+        6..=20 => format!(
+            "{gap} points under the pass mark. Work the top two or three deviations, then rescore; \
+             more than that per pass and they trade off invisibly."
+        ),
+        _ => format!(
+            "Still far out: {gap} points under the pass mark. Fix the largest deviations by family \
+             before touching individual features -- rhythm and function words first."
+        ),
+    }
+}
+
+#[cfg(test)]
+mod loop_advice_tests {
+    use super::*;
+
+    /// Advice for a draft whose deviation is `deviation` times what the author's
+    /// own passages reach, against a pass mark of 90.
+    fn advice(deviation: f64, style: u8, score: u8) -> String {
+        let mut cal: Calibration = serde_json::from_value(serde_json::json!({
+            "schema_version": 0, "built_at": "", "n_genuine": 0, "n_impostor": 0, "seed": 0,
+            "auc": 1.0, "eer": 0.0, "score_at_far5": 0, "score_at_far1": 0,
+            "recommended_threshold": 90, "genuine_sd": 0.0, "genuine_deviation_p90": 1.0,
+            "usable": true, "notes": [],
+        }))
+        .unwrap();
+        let none = || Vec::new();
+        cal.by_length = vec![crate::calibrate::LengthFit {
+            words: 400,
+            fitted_at: 400,
+            fusion: Default::default(),
+            pass: 0.0,
+            far5: 0.0,
+            deviation_mean: 0.5,
+            deviation_p90: 1.0,
+            scalar: crate::calibrate::ScalarStats { mean: none(), sd: none(), p10: none(), p90: none() },
+        }];
+        let d = Distances {
+            delta: 0.0,
+            delta_cosine: 0.0,
+            deviation,
+            families: Vec::new(),
+            top_deviations: Vec::new(),
+            words: 400,
+            background_is_bootstrap: true,
+        };
+        advice_for_loop(&d, Some(&cal), Some(style), Some(score), Some(90))
+    }
+
+    #[test]
+    fn under_the_pass_mark_it_never_says_to_stop_or_that_it_is_close() {
+        for deviation in [0.6, 1.2, 9.0] {
+            for score in [0, 13, 55, 69, 75, 89] {
+                let a = advice(deviation, score, score);
+                assert!(!a.contains("stop") && !a.contains("Close."), "{score}: {a}");
+                let gap = format!("{} point", 90 - score);
+                assert!(a.contains(&gap), "{score}: {a}");
+                assert_eq!(a.contains("--exemplars"), deviation < 1.0, "{score}: {a}");
+            }
+        }
+        assert!(advice(9.0, 90, 90).contains("then stop"));
+    }
+
+    #[test]
+    fn a_score_held_down_by_copying_gets_advice_about_copying() {
+        let a = advice(0.6, 95, 60);
+        assert!(a.contains("--revises") && a.contains("95") && !a.contains("--exemplars"), "{a}");
     }
 }
 
